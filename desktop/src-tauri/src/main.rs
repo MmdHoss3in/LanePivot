@@ -178,7 +178,9 @@ async fn pick_executable(window: tauri::WebviewWindow) -> Result<Option<String>,
 
 #[tauri::command]
 fn minimize_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
-    window.hide().map_err(message)
+    let hwnd = window.hwnd().map_err(message)?;
+    platform::hide_tray_window(hwnd.0 as isize);
+    Ok(())
 }
 
 fn apply_live(engine: &Engine, profile: &[u8]) -> Result<bool, String> {
@@ -381,10 +383,8 @@ fn stop_engine(engine: State<'_, Engine>) -> Result<(), String> {
 }
 
 fn restore_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+    if let Some(hwnd) = app.get_webview_window("main").and_then(|window| window.hwnd().ok()) {
+        platform::restore_tray_window(hwnd.0 as isize);
     }
 }
 
@@ -406,27 +406,25 @@ fn main() {
             }
             let window = app.get_webview_window("main").ok_or("Missing LanePivot window")?;
             platform::install_tray_minimize(window.hwnd()?.0 as isize)?;
-            let open = MenuItem::with_id(app, "open", "Open LanePivot", true, None::<&str>)?;
-            let stop = MenuItem::with_id(app, "stop", "Stop routing", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &stop, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
             let icon = app.default_window_icon().cloned().ok_or("Missing LanePivot tray icon")?;
             TrayIconBuilder::with_id("lanepivot").icon(icon).tooltip("LanePivot").menu(&menu).show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
-                    "open" => restore_window(app),
-                    "stop" => { let _ = app.state::<Engine>().state.lock().unwrap().stop(); }
+                    "show" => restore_window(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
+                    if matches!(event,
+                        TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } |
+                        TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
+                    ) {
                         restore_window(tray.app_handle());
                     }
                 }).build(app)?;
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) { window.app_handle().exit(0); }
         })
         .invoke_handler(tauri::generate_handler![
             dashboard, runtime_snapshot, list_adapters, save_workspace, start_engine, stop_engine, pick_executable, minimize_to_tray,

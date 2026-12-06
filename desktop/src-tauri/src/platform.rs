@@ -21,7 +21,7 @@ use windows_sys::Win32::{
     UI::{
         Controls::Dialogs::{CommDlgExtendedError, GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS},
-        WindowsAndMessaging::{IsIconic, PostMessageW, ShowWindow, SC_MINIMIZE, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, WM_APP, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND},
+        WindowsAndMessaging::{IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SC_MINIMIZE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND},
     },
 };
 
@@ -181,14 +181,28 @@ pub fn install_tray_minimize(hwnd: isize) -> io::Result<()> {
     Ok(())
 }
 
+pub fn restore_tray_window(hwnd: isize) {
+    let hwnd = hwnd as HWND;
+    // Read the HWND state because the toolkit can have a stale visibility flag.
+    unsafe {
+        let show = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
+        ShowWindow(hwnd, show as i32);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn hide_tray_window(hwnd: isize) {
+    unsafe { ShowWindow(hwnd as HWND, SW_HIDE as i32); }
+}
+
 unsafe extern "system" fn tray_minimize_handler(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize) -> LRESULT {
     let enabled = MINIMIZE_TO_TRAY.load(Ordering::Relaxed);
-    if enabled && message == WM_SYSCOMMAND && wparam & 0xfff0 == SC_MINIMIZE as usize {
-        ShowWindow(hwnd, SW_HIDE as i32);
+    if message == WM_CLOSE || (enabled && message == WM_SYSCOMMAND && wparam & 0xfff0 == SC_MINIMIZE as usize) {
+        hide_tray_window(hwnd as isize);
         return 0;
     }
     if message == HIDE_MINIMIZED_WINDOW {
-        if enabled && IsIconic(hwnd) != 0 { ShowWindow(hwnd, SW_HIDE as i32); }
+        if enabled && IsIconic(hwnd) != 0 { hide_tray_window(hwnd as isize); }
         return 0;
     }
     if message == WM_NCDESTROY {

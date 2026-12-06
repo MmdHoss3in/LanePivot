@@ -40,7 +40,7 @@ and runs its WinDivert packet capture in a separate elevated worker.
 | Live changes | Apply edits and profile switches to new TCP connections and subsequent UDP traffic. Reconnect existing TCP sessions to apply the new route. |
 | Multiple adapters | Choose any available adapter in a rule. Optionally forward unmatched connections through the primary adapter. |
 | Rule import | Read saved Proxifier and ProxyBridge profiles from their Windows profile folders. Compatible rules are appended in source order. The import summary reports duplicates and unsupported entries. |
-| System tray | Minimize and keep routing active. Stop, close the window, or choose Quit to end the capture session. |
+| System tray | Closing the window hides it and keeps routing active. Click the tray icon or select Show to restore it. Choose Quit to stop routing and exit. |
 
 ## Install
 
@@ -71,6 +71,12 @@ remains visible in Windows Installed apps.
 4. Leave **Target hosts** and **Target ports** blank to match any host and port.
    Click **Start**, approve the Windows prompt for the worker, and wait for
    **Running**. Open the apps and check **Activity** for the selected routes.
+
+When a rule would send a connection back to its own proxy endpoint, LanePivot
+considers the next matching rule. For configured loopback proxies, LanePivot
+also skips Proxy rules for the process that owns the proxy listener. Direct
+and Block rules still apply. If a separate process handles your proxy's remote
+connection, add a Direct rule for that process above any broad Proxy rules.
 
 ### Hostnames and adapter priority
 

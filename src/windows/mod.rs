@@ -221,7 +221,7 @@ fn select_rule(policy: &SharedPolicy, owners: &mut Owners, flow: Flow) -> Option
     let pid = owners.pid(flow)?;
     if pid == std::process::id() { return None; }
     let executable = owners::image_path(pid)?;
-    policy.read().unwrap().select(&executable, flow)
+    policy.read().unwrap().select_for_owner(&executable, flow, |endpoints| owners.is_local_proxy(pid, endpoints))
 }
 
 fn routed_ip(ip: IpAddr) -> bool {
@@ -402,6 +402,34 @@ fn reinject(divert: &Divert, bytes: &mut [u8], address: divert::Address, modifie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_proxy_rules_for_local_proxy_owners_and_matching_proxy_endpoints() {
+        let proxy_rule = |name, endpoint| Arc::new(Rule::legacy(name, "*", Route {
+            interface: None, proxy: Some(parse_proxy(endpoint).unwrap()),
+        }, String::new()).unwrap());
+        let local = proxy_rule("Local proxy", "socks5://127.0.0.1:10808");
+        let remote = proxy_rule("Remote proxy", "socks5://203.0.113.1:1080");
+        let direct = Arc::new(Rule::legacy("Direct fallback", "*", Route {
+            interface: None, proxy: None,
+        }, String::new()).unwrap());
+        let local_first = Policy::legacy(vec![local.clone(), remote.clone(), direct.clone()]);
+        let remote_first = Policy::legacy(vec![remote, local, direct]);
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            let mut flow = Flow { src: "192.0.2.2:40000".parse().unwrap(), dst: "203.0.113.8:443".parse().unwrap(), protocol };
+            let mut checks = 0;
+            let route = local_first.select_for_owner("proxy-core.exe", flow, |endpoints| {
+                assert_eq!(endpoints, &["127.0.0.1:10808".parse::<SocketAddr>().unwrap()]);
+                checks += 1;
+                true
+            }).unwrap();
+            assert_eq!(route.name, "Direct fallback");
+            assert_eq!(checks, 1);
+            assert_eq!(local_first.select("browser.exe", flow).unwrap().name, "Local proxy");
+            flow.dst = "203.0.113.1:1080".parse().unwrap();
+            assert_eq!(remote_first.select("browser.exe", flow).unwrap().name, "Local proxy");
+        }
+    }
 
     #[test]
     fn shared_tcp_listener_keeps_each_apps_route() {

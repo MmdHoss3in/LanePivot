@@ -1,5 +1,8 @@
 use super::packet::{Flow, Protocol};
-use std::{io, net::{IpAddr, Ipv4Addr, Ipv6Addr}};
+use std::{collections::HashSet, io, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, time::{Duration, Instant}};
+
+const TCP_OWNER_PID_LISTENER: u32 = 3;
+const TCP_OWNER_PID_ALL: u32 = 5;
 
 #[link(name = "iphlpapi")]
 extern "system" {
@@ -49,24 +52,64 @@ pub fn image_path(pid: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&name[..size as usize]))
 }
 
-pub struct Owners { storage: Vec<u32> }
+pub struct Owners {
+    storage: Vec<u32>,
+    proxy_endpoints: Vec<SocketAddr>,
+    proxy_pids: HashSet<u32>,
+    proxy_lookup_at: Option<Instant>,
+}
 
 impl Owners {
-    pub fn new() -> Self { Self { storage: vec![0; 4096] } }
+    pub fn new() -> Self {
+        Self { storage: vec![0; 4096], proxy_endpoints: Vec::new(), proxy_pids: HashSet::new(), proxy_lookup_at: None }
+    }
 
-    fn table(&mut self, ipv6: bool, udp: bool) -> Option<&[u32]> {
+    fn table(&mut self, ipv6: bool, udp: bool, tcp_class: u32) -> Option<&[u32]> {
         let family = if ipv6 { 23 } else { 2 };
         for _ in 0..4 {
             let mut size = (self.storage.len() * 4) as u32;
             let status = unsafe {
                 if udp { GetExtendedUdpTable(self.storage.as_mut_ptr(), &mut size, 0, family, 1, 0) }
-                else { GetExtendedTcpTable(self.storage.as_mut_ptr(), &mut size, 0, family, 5, 0) }
+                else { GetExtendedTcpTable(self.storage.as_mut_ptr(), &mut size, 0, family, tcp_class, 0) }
             };
             if status == 0 { return self.storage.get(..size as usize / 4); }
             if status != 122 || size > 32 * 1024 * 1024 { return None; }
             self.storage.resize((size as usize).div_ceil(4) + 1024, 0);
         }
         None
+    }
+
+    pub fn is_local_proxy(&mut self, pid: u32, endpoints: &[SocketAddr]) -> bool {
+        if endpoints.is_empty() { return false; }
+        if self.proxy_endpoints != endpoints || self.proxy_lookup_at.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
+            let mut owners = vec![None; endpoints.len()];
+            for ipv6 in [false, true] {
+                if let Some((&count, rows)) = self.table(ipv6, false, TCP_OWNER_PID_LISTENER).and_then(|table| table.split_first()) {
+                    let width = if ipv6 { 14 } else { 6 };
+                    for row in rows.chunks_exact(width).take(count as usize) {
+                        let (bound, port, owner) = if ipv6 {
+                            (crate::profile::normalize_ip(ipv6_address(&row[..4])), port_number(row[5]), row[13])
+                        } else {
+                            (ipv4_address(row[1]), port_number(row[2]), row[5])
+                        };
+                        for (endpoint, matched) in endpoints.iter().zip(&mut owners) {
+                            if endpoint.port() != port || owner == 0 { continue; }
+                            let ip = endpoint.ip();
+                            let specificity = if ip == bound { 3 }
+                                else if !bound.is_unspecified() { continue; }
+                                else if ip.is_ipv6() == ipv6 { 2 }
+                                // An IPv6 wildcard listener can also own IPv4 traffic.
+                                else if ipv6 { 1 } else { continue; };
+                            if matched.is_none_or(|(rank, _)| specificity > rank) { *matched = Some((specificity, owner)); }
+                        }
+                    }
+                }
+            }
+            self.proxy_pids = owners.into_iter().flatten().map(|(_, owner)| owner).collect();
+            self.proxy_endpoints = endpoints.to_vec();
+            self.proxy_lookup_at = Some(Instant::now());
+        }
+        self.proxy_pids.contains(&pid)
     }
 
     pub fn pid(&mut self, flow: Flow) -> Option<u32> {
@@ -81,7 +124,7 @@ impl Owners {
     }
 
     fn find(&mut self, flow: Flow, ipv6: bool, udp: bool) -> Option<u32> {
-        let table = self.table(ipv6, udp)?;
+        let table = self.table(ipv6, udp, TCP_OWNER_PID_ALL)?;
         let (&count, rows) = table.split_first()?;
         let width = match (ipv6, udp) { (false, false) => 6, (false, true) => 3, (true, false) => 14, (true, true) => 7 };
         let mut exact = None;
@@ -89,24 +132,14 @@ impl Owners {
         let mut exact_ambiguous = false;
         let mut wildcard_ambiguous = false;
         for row in rows.chunks_exact(width).take(count as usize) {
-            let port = |i: usize| u16::from_be(row[i] as u16);
-            let v4 = |i: usize| IpAddr::V4(Ipv4Addr::from(row[i].to_ne_bytes()));
-            let v6 = |i: usize| {
-                let mut octets = [0; 16];
-                for (destination, source) in octets.chunks_exact_mut(4).zip(&row[i..i + 4]) {
-                    destination.copy_from_slice(&source.to_ne_bytes());
-                }
-                IpAddr::V6(Ipv6Addr::from(octets))
-            };
-            let normalize = |ip| match ip {
-                IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
-                ip => ip,
-            };
+            let port = |i: usize| port_number(row[i]);
+            let v4 = |i: usize| ipv4_address(row[i]);
+            let v6 = |i: usize| crate::profile::normalize_ip(ipv6_address(&row[i..i + 4]));
             let (src, src_port, pid) = match (ipv6, udp) {
                 (false, false) if v4(3) == flow.dst.ip() && port(4) == flow.dst.port() => (v4(1), port(2), row[5]),
-                (true, false) if normalize(v6(6)) == flow.dst.ip() && port(11) == flow.dst.port() => (normalize(v6(0)), port(5), row[13]),
+                (true, false) if v6(6) == flow.dst.ip() && port(11) == flow.dst.port() => (v6(0), port(5), row[13]),
                 (false, true) => (v4(0), port(1), row[2]),
-                (true, true) => (normalize(v6(0)), port(5), row[6]),
+                (true, true) => (v6(0), port(5), row[6]),
                 _ => continue,
             };
             if pid == 0 || src_port != flow.src.port() { continue; }
@@ -121,5 +154,37 @@ impl Owners {
         if exact.is_some() { if exact_ambiguous { None } else { exact } }
         else if wildcard_ambiguous { None }
         else { wildcard }
+    }
+}
+
+fn port_number(word: u32) -> u16 { u16::from_be(word as u16) }
+
+fn ipv4_address(word: u32) -> IpAddr { Ipv4Addr::from(word.to_ne_bytes()).into() }
+
+fn ipv6_address(words: &[u32]) -> IpAddr {
+    let mut octets = [0; 16];
+    for (destination, source) in octets.chunks_exact_mut(4).zip(words) {
+        destination.copy_from_slice(&source.to_ne_bytes());
+    }
+    Ipv6Addr::from(octets).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn finds_windows_listener_owners_for_local_proxy_endpoints() {
+        let mut owners = Owners::new();
+        let pid = std::process::id();
+        for bind in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"] {
+            let listener = TcpListener::bind(bind).unwrap();
+            let endpoint = listener.local_addr().unwrap();
+            let localhost = if endpoint.is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() };
+            let configured = SocketAddr::new(localhost, endpoint.port());
+            assert!(owners.is_local_proxy(pid, &[configured]), "{bind}");
+            assert!(!owners.is_local_proxy(0, &[configured]));
+        }
     }
 }

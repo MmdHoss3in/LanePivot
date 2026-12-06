@@ -1,6 +1,6 @@
 use super::{dns_cache, owners, packet::{Flow, Protocol}, relay::{Proxy, ProxyKind, Route}};
 use crate::profile::{self, Action, AdapterSelection, Criteria, Host, Profile, RuleProtocol};
-use std::{collections::{HashMap, HashSet}, error::Error, io, net::{IpAddr, ToSocketAddrs}, sync::{Arc, RwLock}, time::Instant};
+use std::{collections::{HashMap, HashSet}, error::Error, io, net::{IpAddr, SocketAddr, ToSocketAddrs}, sync::{Arc, RwLock}, time::Instant};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Rule {
@@ -48,13 +48,16 @@ pub(crate) struct Policy {
     default: Option<Arc<Rule>>,
     domains: DomainAddresses,
     masks: DomainMasks,
+    local_proxies: Vec<SocketAddr>,
 }
 
 impl Policy {
     pub fn shared(self) -> SharedPolicy { Arc::new(RwLock::new(self)) }
 
     pub(super) fn legacy(rules: Vec<Arc<Rule>>) -> Self {
-        Self { rules, default: None, domains: HashMap::new(), masks: HashMap::new() }
+        let mut policy = Self { rules, default: None, domains: HashMap::new(), masks: HashMap::new(), local_proxies: Vec::new() };
+        policy.cache_local_proxies();
+        policy
     }
 
     pub fn compile(profile: &Profile, previous: Option<&Self>) -> Result<Self, String> {
@@ -113,15 +116,42 @@ impl Policy {
                 description: format!("Direct via {}", profile.adapter_order[0]),
             }));
         }
+        policy.cache_local_proxies();
         Ok(policy)
+    }
+
+    fn cache_local_proxies(&mut self) {
+        self.local_proxies = self.rules.iter().filter_map(|rule| {
+            let proxy = rule.route.as_ref()?.proxy.as_ref()?;
+            let ip = profile::normalize_ip(proxy.address.ip());
+            ip.is_loopback().then(|| SocketAddr::new(ip, proxy.address.port()))
+        }).collect();
+        self.local_proxies.sort_unstable();
+        self.local_proxies.dedup();
     }
 
     pub fn is_empty(&self) -> bool { self.rules.is_empty() && self.default.is_none() }
 
+    #[cfg(test)]
     pub(super) fn select(&self, executable: &str, flow: Flow) -> Option<Arc<Rule>> {
+        self.select_for_owner(executable, flow, |_| false)
+    }
+
+    pub(super) fn select_for_owner(&self, executable: &str, flow: Flow, mut is_local_proxy: impl FnMut(&[SocketAddr]) -> bool) -> Option<Arc<Rule>> {
         let executable = profile::normalize_path(executable);
         let now = Instant::now();
-        self.rules.iter().find(|rule| rule.matches(&executable, flow, &self.domains, &self.masks, now)).or(self.default.as_ref()).cloned()
+        let mut local_proxy = None;
+        for rule in &self.rules {
+            if !rule.matches(&executable, flow, &self.domains, &self.masks, now) { continue; }
+            if let Some(proxy) = rule.route.as_ref().and_then(|route| route.proxy.as_ref()) {
+                let same_endpoint = flow.dst.port() == proxy.address.port()
+                    && profile::normalize_ip(flow.dst.ip()) == profile::normalize_ip(proxy.address.ip());
+                if same_endpoint { continue; }
+                if !self.local_proxies.is_empty() && *local_proxy.get_or_insert_with(|| is_local_proxy(&self.local_proxies)) { continue; }
+            }
+            return Some(Arc::clone(rule));
+        }
+        self.default.clone()
     }
 
     pub fn log(&self) {

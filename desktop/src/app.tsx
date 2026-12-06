@@ -445,8 +445,8 @@ function Settings({ profile, adapters, locked, onChange, onRefresh, startupUpdat
     <Glass className="panel settings">
       <h2>System tray</h2>
       <label className="setting-toggle">
-        <span><strong>Minimize to tray</strong>
-          <small>Minimizing keeps routing active. Close the window or select Quit from the tray to stop routing and exit.</small></span>
+        <span><strong>Minimize button hides to tray</strong>
+          <small>Closing the window always hides it and keeps routing active. Select Quit from the tray to stop routing and exit.</small></span>
         <Switch checked={profile.minimize_to_tray} disabled={locked}
           onCheckedChange={minimize_to_tray => onChange({ ...profile, minimize_to_tray })} />
       </label>
