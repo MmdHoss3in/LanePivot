@@ -1,0 +1,139 @@
+<p align="center">
+  <img src="desktop/public/lanepivot.png" width="112" alt="LanePivot logo">
+</p>
+
+<h1 align="center">LanePivot</h1>
+
+<p align="center">Per-app TCP and UDP routing for Windows</p>
+
+<p align="center">
+  <a href="https://github.com/MmdHoss3in/LanePivot/releases/latest"><img src="https://img.shields.io/github/v/release/MmdHoss3in/LanePivot?label=download&color=1878d8" alt="Download the latest LanePivot release"></a>
+</p>
+
+LanePivot gives each application its own route. Send Discord through a local
+SOCKS5 proxy, bind a browser or game to another network adapter, or block
+specific destinations. LanePivot uses the Windows interfaces you already have
+and runs its WinDivert packet capture in a separate elevated worker.
+
+## Screenshots
+
+![LanePivot routing rules with example applications, proxy and direct routes](docs/images/rules.png)
+
+<details>
+<summary>Profiles, proxies, and settings</summary>
+
+![Named profiles and the active profile](docs/images/profiles.png)
+
+![Reusable SOCKS5 proxy endpoint](docs/images/proxies.png)
+
+![Adapter priority, tray preferences, and the startup update setting](docs/images/settings.png)
+
+</details>
+
+## Features
+
+| Feature | Behavior |
+| --- | --- |
+| Per-app rules | Match executable names or paths, target hosts, ports, and TCP or UDP. The first enabled match wins. |
+| Proxy, Direct, and Block | Use a SOCKS5, HTTP CONNECT, or HTTPS CONNECT proxy, select a Windows adapter for a direct route, or drop matching traffic. SOCKS5 supports TCP and UDP when the proxy supports UDP association. |
+| Profiles and saved proxies | Keep separate rule sets for different tasks. Reuse an endpoint in multiple profiles and change it in one place. |
+| Live changes | Apply edits and profile switches to new TCP connections and subsequent UDP traffic. Reconnect existing TCP sessions to apply the new route. |
+| Multiple adapters | Choose any available adapter in a rule. Optionally forward unmatched connections through the primary adapter. |
+| Rule import | Read saved Proxifier and ProxyBridge profiles from their Windows profile folders. Compatible rules are appended in source order. The import summary reports duplicates and unsupported entries. |
+| System tray | Minimize and keep routing active. Stop, close the window, or choose Quit to end the capture session. |
+
+## Install
+
+1. Use **Windows 11 x64** with Microsoft Edge WebView2 Runtime. The installer
+   includes a WebView2 bootstrapper for systems that need the runtime.
+2. Install the [official ProxyBridge Windows package](https://proxybridge.interceptsuite.com/download/)
+   that provides **WinDivert 2.2.2-A**. LanePivot checks the installed DLL and
+   driver against pinned hashes. The LanePivot installer depends on those
+   files in the standard ProxyBridge installation directory.
+3. Download **LanePivot_…_x64-setup.exe** from
+   [GitHub Releases](https://github.com/MmdHoss3in/LanePivot/releases/latest).
+   Use the SHA-256 file in the release to check the download. The installer
+   requests Administrator approval for a machine-wide install.
+
+If you used RouteForge, quit its routing session before opening LanePivot.
+On first launch, LanePivot copies the saved profiles, proxies, rules and
+adapter preferences into its own settings directory. The old installation
+remains visible in Windows Installed apps.
+
+## Quick start
+
+1. In **Proxies**, add a local SOCKS5 endpoint such as <code>socks5://127.0.0.1:10808</code>.
+   Keep the proxy client running and pause ProxyBridge interception for the test.
+2. In **Rules**, add a **Proxy** rule for <code>Discord.exe; DiscordSystemHelper.exe</code>
+   and select your saved proxy. Choose **Windows default** for a loopback proxy.
+   The proxy client's own upstream connection determines its physical adapter.
+3. Add a **Direct** rule for <code>msedge.exe</code> and choose the adapter you want Edge to use.
+4. Leave **Target hosts** and **Target ports** blank to match any host and port.
+   Click **Start**, approve the Windows prompt for the worker, and wait for
+   **Running**. Open the apps and check **Activity** for the selected routes.
+
+### Hostnames and adapter priority
+
+- Use exact hostnames, wildcard hostnames such as <code>*.example.com</code>,
+  IP addresses or IP ranges. Wildcard matching uses the Windows DNS Client
+  cache. A connection can precede the cache refresh, and different hostnames
+  can share an IP address.
+- With two or more adapters ranked in **Settings**, Start sets Windows interface
+  metrics. Primary gets <code>1</code>, and the other ranks end at <code>9999</code>.
+  With four adapters the values are <code>1</code>, <code>9997</code>,
+  <code>9998</code>, and <code>9999</code>.
+- Zero or one ranked adapter leaves Windows metrics alone. Dropping below two
+  while routing, stopping, or quitting returns managed adapters to Automatic.
+  Forced termination of the elevated worker or loss of power can interrupt that
+  cleanup.
+
+## Updates
+
+**Settings → Check for updates on startup** controls a single background check
+against this repository's latest stable GitHub release. Failed checks are quiet
+and can run again on the next launch.
+
+| Option | What happens |
+| --- | --- |
+| **Update now** | Download the release installer and verify its size and SHA-256 digest against GitHub's release metadata. LanePivot then stops routing and opens the installer for Windows approval. |
+| **Remind Later** | Dismiss the dialog for this launch. |
+| **Don't show again** | Dismiss reminders for this version. Newer releases can still be offered. |
+
+## Build from source
+
+Build on Windows with Rust, Node.js, npm, and the
+[Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/).
+The standard x64 MSVC target works with Visual Studio Build Tools.
+
+```powershell
+cargo test --locked
+cargo build --release --locked
+.\desktop\stage-engine.ps1
+
+Set-Location .\desktop
+npm ci
+npm run build
+npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis
+```
+
+The NSIS installer is under <code>desktop/src-tauri/target/&lt;target&gt;/release/bundle/nsis</code>.
+To preview the interface with example data, run <code>npm run dev</code> from
+<code>desktop</code>.
+
+To publish an update, tag a stable release such as <code>v0.5.1</code> and attach
+the matching <code>LanePivot_0.5.1_x64-setup.exe</code> as a GitHub Release asset.
+The updater uses GitHub's published SHA-256 asset digest. Run the Rust tests and
+test startup, routing, and Stop before publishing.
+
+## Support
+
+Report issues in [GitHub Issues](https://github.com/MmdHoss3in/LanePivot/issues).
+Include the LanePivot version, your Windows version, the rule type, and the
+relevant Activity lines. Keep proxy credentials and private addresses out of
+public reports.
+
+Third-party notices are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+
+## Stars
+
+<a href="https://github.com/MmdHoss3in/LanePivot/stargazers"><img src="https://img.shields.io/github/stars/MmdHoss3in/LanePivot?style=social" alt="GitHub stars for LanePivot"></a>

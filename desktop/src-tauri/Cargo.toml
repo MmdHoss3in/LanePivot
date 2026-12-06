@@ -1,0 +1,23 @@
+[package]
+name = "lanepivot-desktop"
+version = "0.5.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+getrandom = "0.4"
+quick-xml = { version = "0.42", features = ["serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+sha2 = "0.11"
+tauri = { version = "2", features = ["tray-icon"] }
+tempfile = "3"
+url = "2"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_System_Com", "Win32_System_Threading",
+  "Win32_System_Registry", "Win32_Security", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
