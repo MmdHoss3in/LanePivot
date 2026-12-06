@@ -5,9 +5,10 @@ routing worker. See the [project README](../README.md) for installing, routing
 rules, importing profiles, and building a release.
 
 The dashboard starts with ordinary Windows permissions. Clicking Start checks
-the installed WinDivert runtime, then asks Windows to elevate the bundled
-worker. Private local pipes carry the active routing profile, log output and
-stop signal. The GUI stores profiles and proxies under
+for WinDivert next to the routing worker. The installer places both there and
+Windows asks for approval to start the elevated worker. Private local pipes
+carry the active routing profile, log output and stop signal. The GUI stores
+profiles and proxies under
 <code>%APPDATA%\com.lanepivot.desktop</code>.
 
 Use <code>npm run dev</code> for the browser preview with synthetic data. Use

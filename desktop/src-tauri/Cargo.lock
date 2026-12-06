@@ -1701,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "lanepivot-desktop"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "getrandom 0.4.3",
  "quick-xml",

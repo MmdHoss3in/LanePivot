@@ -46,14 +46,14 @@ and runs its WinDivert packet capture in a separate elevated worker.
 
 1. Use **Windows 11 x64** with Microsoft Edge WebView2 Runtime. The installer
    includes a WebView2 bootstrapper for systems that need the runtime.
-2. Install the [official ProxyBridge Windows package](https://proxybridge.interceptsuite.com/download/)
-   that provides **WinDivert 2.2.2-A**. LanePivot checks the installed DLL and
-   driver against pinned hashes. The LanePivot installer depends on those
-   files in the standard ProxyBridge installation directory.
-3. Download **LanePivot_…_x64-setup.exe** from
+2. Download **LanePivot_…_x64-setup.exe** from
    [GitHub Releases](https://github.com/MmdHoss3in/LanePivot/releases/latest).
    Use the SHA-256 file in the release to check the download. The installer
-   requests Administrator approval for a machine-wide install.
+   requests Administrator approval for a machine-wide install and includes the
+   x64 WinDivert DLL and signed driver. ProxyBridge and Proxifier are optional
+   sources for importing rules.
+3. Open LanePivot. The first time you click **Start**, approve the Windows
+   prompt for its routing worker. WinDivert loads its driver on demand.
 
 If you used RouteForge, quit its routing session before opening LanePivot.
 On first launch, LanePivot copies the saved profiles, proxies, rules and
@@ -63,7 +63,7 @@ remains visible in Windows Installed apps.
 ## Quick start
 
 1. In **Proxies**, add a local SOCKS5 endpoint such as <code>socks5://127.0.0.1:10808</code>.
-   Keep the proxy client running and pause ProxyBridge interception for the test.
+   Keep your local proxy running when you use a loopback endpoint.
 2. In **Rules**, add a **Proxy** rule for <code>Discord.exe; DiscordSystemHelper.exe</code>
    and select your saved proxy. Choose **Windows default** for a loopback proxy.
    The proxy client's own upstream connection determines its physical adapter.
@@ -123,6 +123,9 @@ npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis
 ```
 
 The NSIS installer is under <code>desktop/src-tauri/target/&lt;target&gt;/release/bundle/nsis</code>.
+The staging script fetches the pinned WinDivert binaries and corresponding
+source from the upstream release. To use an already verified copy of the
+WinDivert x64 files, pass its directory as <code>-WinDivertDirectory</code>.
 To preview the interface with example data, run <code>npm run dev</code> from
 <code>desktop</code>.
 
@@ -138,7 +141,9 @@ Include the LanePivot version, your Windows version, the rule type, and the
 relevant Activity lines. Keep proxy credentials and private addresses out of
 public reports.
 
-Third-party notices are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+Third-party notices are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)
+and the [WinDivert notice](third_party/windivert/NOTICE.txt). The installer
+includes the WinDivert license and corresponding source in <code>third-party</code>.
 
 ## Stars
 

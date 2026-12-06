@@ -298,7 +298,7 @@ fn run_worker(engine: &Engine, helper: &Path, profile: &[u8], generation: u64) -
     {
         let mut inner = engine.state.lock().unwrap();
         if inner.generation != generation { return Ok(()); }
-        inner.log("Verified WinDivert 2.2.2-A in the existing ProxyBridge installation.".into());
+        inner.log("Found LanePivot's bundled WinDivert runtime.".into());
     }
     let (mut server, name) = platform::Server::create().map_err(|error| format!("Could not create the worker pipes: {error}"))?;
     let process = platform::start_worker(helper, &["--desktop-worker".into(), name])

@@ -81,8 +81,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("--desktop-worker") => desktop_ipc::worker(args),
         #[cfg(windows)]
         Some("--check-desktop-runtime") => {
-            let dll = desktop_ipc::verified_runtime()?;
-            println!("Verified WinDivert 2.2.2-A at {}", dll.display());
+            let dll = desktop_ipc::bundled_runtime()?;
+            println!("Found LanePivot's installed WinDivert runtime at {}", dll.display());
             Ok(())
         }
         None | Some("--help" | "-h") => {

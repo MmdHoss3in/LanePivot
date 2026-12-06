@@ -1,9 +1,4 @@
-use sha2::{Digest, Sha256};
-use std::{ffi::OsString, fs, io, os::windows::{ffi::OsStringExt, io::AsRawHandle}, path::PathBuf};
-use windows_sys::Win32::{
-    System::Com::CoTaskMemFree,
-    UI::Shell::{SHGetKnownFolderPath, FOLDERID_ProgramFilesX64},
-};
+use std::{fs, io, os::windows::io::AsRawHandle, path::{Path, PathBuf}};
 use crate::{
     profile::{Profile, APPLIED, MAX_PROFILE_BYTES, READY, REJECTED, START, STOP, UPDATE},
     windows::{metrics::Metrics, policy::Policy},
@@ -17,29 +12,23 @@ extern "system" {
 
 pub const PREFIX: &str = r"\\.\pipe\LanePivot-";
 
-pub fn verified_runtime() -> io::Result<PathBuf> {
-    let mut buffer = std::ptr::null_mut();
-    let status = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFilesX64, 0, std::ptr::null_mut(), &mut buffer) };
-    if status < 0 || buffer.is_null() {
-        return Err(io::Error::other(format!("Could not find the Windows Program Files folder (0x{status:08x}).")));
-    }
-    let length = (0..).take_while(|&index| unsafe { *buffer.add(index) } != 0).count();
-    let folder = OsString::from_wide(unsafe { std::slice::from_raw_parts(buffer, length) });
-    unsafe { CoTaskMemFree(buffer.cast()); }
-    let install = PathBuf::from(folder).join("ProxyBridge");
-    for (name, expected) in [
-        ("WinDivert.dll", "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2"),
-        ("WinDivert64.sys", "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2"),
-    ] {
-        let contents = fs::read(install.join(name)).map_err(|error| {
-            io::Error::other(format!("LanePivot requires the official ProxyBridge Windows installation with WinDivert 2.2.2-A. Could not read {name}: {error}"))
-        })?;
-        let digest: String = Sha256::digest(contents).iter().map(|byte| format!("{byte:02x}")).collect();
-        if digest != expected {
-            return Err(io::Error::other(format!("{name} does not match the verified WinDivert 2.2.2-A runtime.")));
+pub fn bundled_runtime() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let directory = exe.parent().ok_or_else(|| io::Error::other("Could not find the LanePivot engine directory."))?;
+    runtime_in(directory)
+}
+
+fn runtime_in(directory: &Path) -> io::Result<PathBuf> {
+    // Keep the DLL and signed driver together beside the worker. WinDivert
+    // locates its driver relative to the DLL when it opens the first handle.
+    for name in ["WinDivert.dll", "WinDivert64.sys"] {
+        let path = directory.join(name);
+        let is_regular_file = fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_file());
+        if !is_regular_file {
+            return Err(io::Error::other(format!("LanePivot's bundled {name} is missing or invalid at {}. Reinstall LanePivot to restore it.", path.display())));
         }
     }
-    Ok(install.join("WinDivert.dll"))
+    Ok(directory.join("WinDivert.dll"))
 }
 
 pub fn worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
@@ -95,7 +84,7 @@ pub fn worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     })?;
     // Keep the output handle alive while reporting failures from startup and capture.
     let run = || -> Result<(), Box<dyn std::error::Error>> {
-        let driver = verified_runtime()?;
+        let driver = bundled_runtime()?;
         let policy = Policy::compile(&initial, None)?.shared();
         let mut current_order = initial.adapter_order;
         metrics.lock().unwrap().apply(&current_order)?;

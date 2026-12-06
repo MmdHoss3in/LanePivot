@@ -201,7 +201,7 @@ fn settings(args: Vec<OsString>) -> Result<Settings, Box<dyn Error>> {
     } else if proxy.is_none() {
         return Err("Specify --interface for direct routing".into());
     }
-    let dll = dll.unwrap_or_else(|| PathBuf::from(r"C:\Program Files\ProxyBridge\WinDivert.dll"));
+    let dll = match dll { Some(path) => path, None => crate::desktop_ipc::bundled_runtime()? };
     let app = if test_edge { App::Edge } else { App::Discord };
     let mut rules = vec![Arc::new(Rule::legacy(app.label(), app.images(),
         Route { interface: interface.map(|(_, index)| index), proxy }, label,
