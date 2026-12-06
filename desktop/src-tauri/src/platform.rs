@@ -6,7 +6,6 @@ use std::{
     os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle}},
     path::Path,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -20,8 +19,8 @@ use windows_sys::Win32::{
     },
     UI::{
         Controls::Dialogs::{CommDlgExtendedError, GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST},
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS},
-        WindowsAndMessaging::{IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SC_MINIMIZE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteExW, ShellExecuteW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS},
+        WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WM_NCDESTROY},
     },
 };
 
@@ -114,7 +113,14 @@ pub fn start_worker(path: &Path, args: &[String]) -> io::Result<File> {
 }
 
 pub fn start_installer(path: &Path) -> io::Result<File> {
-    launch_elevated(path, &[], SW_SHOWNORMAL)
+    launch_elevated(path, &["/UPDATE".into()], SW_SHOWNORMAL)
+}
+
+pub fn open_diagnostic_file(path: &Path) -> io::Result<()> {
+    let target = wide(path);
+    let verb = wide("open");
+    let result = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    if result as isize > 32 { Ok(()) } else { Err(io::Error::other(format!("Windows could not open the diagnostic log (ShellExecuteW {:#x}).", result as isize))) }
 }
 
 fn launch_elevated(path: &Path, args: &[String], show: i32) -> io::Result<File> {
@@ -146,6 +152,10 @@ pub fn worker_exited(process: &File, timeout_ms: u32) -> bool {
     unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) == WAIT_OBJECT_0 }
 }
 
+pub fn worker_id(process: &File) -> u32 {
+    unsafe { GetProcessId(process.as_raw_handle()) }
+}
+
 pub fn pick_executable(owner: isize) -> io::Result<Option<String>> {
     let mut buffer = vec![0u16; 32768];
     let filter = wide("Applications (*.exe)\0*.exe\0");
@@ -166,17 +176,11 @@ pub fn pick_executable(owner: isize) -> io::Result<Option<String>> {
     Ok(Some(String::from_utf16_lossy(&buffer[..length])))
 }
 
-static MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(true);
 const TRAY_SUBCLASS: usize = 1;
-const HIDE_MINIMIZED_WINDOW: u32 = WM_APP + 17;
 
-pub fn set_minimize_to_tray(enabled: bool) {
-    MINIMIZE_TO_TRAY.store(enabled, Ordering::Relaxed);
-}
-
-pub fn install_tray_minimize(hwnd: isize) -> io::Result<()> {
-    if unsafe { SetWindowSubclass(hwnd as HWND, Some(tray_minimize_handler), TRAY_SUBCLASS, 0) } == 0 {
-        return Err(io::Error::other("Could not register the tray minimize handler."));
+pub fn install_close_to_tray(hwnd: isize) -> io::Result<()> {
+    if unsafe { SetWindowSubclass(hwnd as HWND, Some(close_to_tray), TRAY_SUBCLASS, 0) } == 0 {
+        return Err(io::Error::other("Could not register the close-to-tray handler."));
     }
     Ok(())
 }
@@ -191,28 +195,45 @@ pub fn restore_tray_window(hwnd: isize) {
     }
 }
 
-pub fn hide_tray_window(hwnd: isize) {
-    unsafe { ShowWindow(hwnd as HWND, SW_HIDE as i32); }
-}
-
-unsafe extern "system" fn tray_minimize_handler(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize) -> LRESULT {
-    let enabled = MINIMIZE_TO_TRAY.load(Ordering::Relaxed);
-    if message == WM_CLOSE || (enabled && message == WM_SYSCOMMAND && wparam & 0xfff0 == SC_MINIMIZE as usize) {
-        hide_tray_window(hwnd as isize);
-        return 0;
-    }
-    if message == HIDE_MINIMIZED_WINDOW {
-        if enabled && IsIconic(hwnd) != 0 { hide_tray_window(hwnd as isize); }
+unsafe extern "system" fn close_to_tray(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize) -> LRESULT {
+    if message == WM_CLOSE {
+        ShowWindow(hwnd, SW_HIDE as i32);
         return 0;
     }
     if message == WM_NCDESTROY {
-        RemoveWindowSubclass(hwnd, Some(tray_minimize_handler), id);
+        RemoveWindowSubclass(hwnd, Some(close_to_tray), id);
     }
-    let result = DefSubclassProc(hwnd, message, wparam, lparam);
-    if enabled && message == WM_SIZE && wparam == SIZE_MINIMIZED as usize {
-        PostMessageW(hwnd, HIDE_MINIMIZED_WINDOW, 0, 0);
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
+#[cfg(test)]
+#[test]
+fn native_minimize_keeps_a_visible_taskbar_window_and_close_hides_it() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, IsWindowVisible, SendMessageW, SC_MINIMIZE,
+        SW_SHOWNOACTIVATE, WM_SYSCOMMAND, WS_OVERLAPPEDWINDOW,
+    };
+
+    let class = wide("STATIC");
+    let hwnd = unsafe {
+        CreateWindowExW(0, class.as_ptr(), null(), WS_OVERLAPPEDWINDOW,
+            -30000, -30000, 320, 200, null_mut(), null_mut(), null_mut(), null())
+    };
+    assert!(!hwnd.is_null(), "{}", io::Error::last_os_error());
+    struct Window(HWND);
+    impl Drop for Window {
+        fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
     }
-    result
+    let window = Window(hwnd);
+    install_close_to_tray(window.0 as isize).unwrap();
+    unsafe {
+        ShowWindow(window.0, SW_SHOWNOACTIVATE as i32);
+        SendMessageW(window.0, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+        assert_ne!(IsIconic(window.0), 0);
+        assert_ne!(IsWindowVisible(window.0), 0);
+        SendMessageW(window.0, WM_CLOSE, 0, 0);
+        assert_eq!(IsWindowVisible(window.0), 0);
+    }
 }
 
 pub struct Server {

@@ -92,7 +92,7 @@ export const sourceProfiles = (source: ImportSource) => invoke<SourceProfile[]>(
 export const importProfile = (source: ImportSource, selected: string, revision: number) => invoke<ImportResult>("import_profile", { source, selected, revision });
 export const adapters = () => invoke<Adapter[]>("list_adapters");
 export const pickExecutable = () => invoke<string | null>("pick_executable");
-export const minimizeToTray = () => invoke<void>("minimize_to_tray");
+export const openDiagnosticLog = () => invoke<void>("open_diagnostic_log");
 export const start = () => invoke<void>("start_engine");
 export const stop = () => invoke<void>("stop_engine");
 export const checkStartupUpdate = () => invoke<{ version: string } | null>("check_startup_update");

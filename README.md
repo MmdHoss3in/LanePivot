@@ -40,7 +40,7 @@ and runs its WinDivert packet capture in a separate elevated worker.
 | Live changes | Apply edits and profile switches to new TCP connections and subsequent UDP traffic. Reconnect existing TCP sessions to apply the new route. |
 | Multiple adapters | Choose any available adapter in a rule. Optionally forward unmatched connections through the primary adapter. |
 | Rule import | Read saved Proxifier and ProxyBridge profiles from their Windows profile folders. Compatible rules are appended in source order. The import summary reports duplicates and unsupported entries. |
-| System tray | Closing the window hides it and keeps routing active. Click the tray icon or select Show to restore it. Choose Quit to stop routing and exit. |
+| System tray | Close hides the window to the tray and keeps routing active. Minimize sends it to the taskbar. Click the tray icon or select Show to restore the window. Choose Quit to stop routing and exit. |
 
 ## Install
 
@@ -143,7 +143,9 @@ continues, restart Windows and try LanePivot before starting other tools that
 use WinDivert.
 
 During a normal Stop, Activity reports whether the WinDivert handle and the
-routing worker were cleaned up. The shared WinDivert driver can remain loaded
+routing worker were cleaned up. Use **Activity → Open diagnostic log** to view
+timestamped lifecycle records from previous sessions. Connection destinations
+stay in the live Activity view. The shared WinDivert driver can remain loaded
 while other applications use it.
 
 Report issues in [GitHub Issues](https://github.com/MmdHoss3in/LanePivot/issues).

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LanePivot",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "identifier": "com.lanepivot.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -31,7 +31,6 @@
     "resources": {
       "resources/lanepivot-engine/lanepivot.exe": "engine/lanepivot.exe",
       "resources/lanepivot-engine/WinDivert.dll": "engine/WinDivert.dll",
-      "resources/lanepivot-engine/WinDivert64.sys": "engine/WinDivert64.sys",
       "resources/lanepivot-engine/WinDivert-LICENSE.txt": "third-party/WinDivert-LICENSE.txt",
       "resources/lanepivot-engine/WinDivert-2.2.2-Source.zip": "third-party/WinDivert-2.2.2-Source.zip",
       "../../third_party/windivert/NOTICE.txt": "third-party/WinDivert-NOTICE.txt",
@@ -40,7 +39,7 @@
     "useLocalToolsDir": true,
     "windows": {
       "webviewInstallMode": { "type": "downloadBootstrapper" },
-      "nsis": { "installMode": "perMachine" }
+      "nsis": { "installMode": "perMachine", "installerHooks": "windows/driver.nsh" }
     }
   }
 }

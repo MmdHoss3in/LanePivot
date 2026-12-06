@@ -4,6 +4,7 @@ mod platform;
 mod import_rules;
 mod workspace;
 mod updates;
+mod diagnostics;
 #[path = "../../../src/profile.rs"]
 #[allow(dead_code)] // The GUI validates criteria. Only the worker matches packets.
 mod profile;
@@ -55,16 +56,17 @@ struct Inner {
     worker_active: bool,
     stopped_cleanly: bool,
     quitting: bool,
+    diagnostics: Option<diagnostics::Diagnostics>,
 }
 
 impl Inner {
     fn push(&mut self, line: String) {
         if line == READY {
             if self.runtime.state == Status::Starting { self.runtime.state = Status::Running; }
-            self.log("Routing is ready.".into());
+            self.lifecycle("Routing is ready.".into());
         } else if line == STOPPED {
             self.stopped_cleanly = true;
-            self.log("Routing stopped after driver and adapter cleanup.".into());
+            self.record("Routing worker reached the end of cleanup.");
         } else if line == APPLIED {
             if let Some(reply) = self.pending.take() { let _ = reply.send(Ok(())); }
             self.log("Routing rules updated.".into());
@@ -72,6 +74,7 @@ impl Inner {
             if let Some(reply) = self.pending.take() { let _ = reply.send(Err(error.into())); }
         } else {
             if let Some(error) = line.strip_prefix("Error: ") { self.runtime.error = Some(error.into()); }
+            if diagnostics::is_worker_diagnostic(&line) { self.record(&line); }
             self.log(line);
         }
     }
@@ -82,10 +85,20 @@ impl Inner {
         self.runtime.logs.push_back(Log { id: self.sequence, line });
     }
 
+    fn record(&self, line: &str) {
+        if let Some(log) = self.diagnostics.as_ref() { let _ = log.record(line); }
+    }
+
+    fn lifecycle(&mut self, line: String) {
+        self.record(&line);
+        self.log(line);
+    }
+
     fn fail(&mut self, error: String) {
         self.writer = None;
         self.pending = None;
         self.runtime.state = Status::Error;
+        self.lifecycle(format!("Error: {error}"));
         self.runtime.error = Some(error);
     }
 
@@ -96,13 +109,16 @@ impl Inner {
         // Either the stop byte or a closed control pipe ends the worker.
         self.pending = None;
         self.runtime.state = Status::Stopping;
+        self.lifecycle("Stop requested.".into());
         Ok(())
     }
 
     fn finish_worker(&mut self, exited: bool) {
+        self.record(if exited { "Routing worker exited." } else { "Could not confirm routing worker exit." });
         match self.runtime.state {
             Status::Stopping if exited && self.stopped_cleanly && self.runtime.error.is_none() => {
                 self.runtime.state = Status::Stopped;
+                self.lifecycle("Routing stopped after driver and adapter cleanup.".into());
             }
             Status::Error => {}
             state => {
@@ -200,10 +216,14 @@ async fn pick_executable(window: tauri::WebviewWindow) -> Result<Option<String>,
 }
 
 #[tauri::command]
-fn minimize_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
-    let hwnd = window.hwnd().map_err(message)?;
-    platform::hide_tray_window(hwnd.0 as isize);
-    Ok(())
+fn open_diagnostic_log(engine: State<'_, Engine>) -> Result<(), String> {
+    let path = {
+        let inner = engine.state.lock().unwrap();
+        let log = inner.diagnostics.as_ref().ok_or("The diagnostic log directory is unavailable.")?;
+        if !log.path().is_file() { log.record("No routing diagnostics have been recorded yet.").map_err(message)?; }
+        log.path().to_path_buf()
+    };
+    platform::open_diagnostic_file(&path).map_err(message)
 }
 
 fn apply_live(engine: &Engine, profile: &[u8]) -> Result<bool, String> {
@@ -270,7 +290,6 @@ fn persist_workspace(path: &Path, engine: &Engine, previous: &Workspace, mut wor
         }
         return Err(format!("Could not save the routing profile: {}", error.error));
     }
-    platform::set_minimize_to_tray(workspace.minimize_to_tray);
     Ok(workspace)
 }
 
@@ -322,11 +341,12 @@ fn run_worker(engine: &Engine, helper: &Path, profile: &[u8], generation: u64) -
         let mut inner = engine.state.lock().unwrap();
         if inner.generation != generation { return Ok(()); }
         if inner.quitting { return Ok(()); }
-        inner.log(format!("Starting LanePivot {} with bundled WinDivert 2.2.2-A.", env!("CARGO_PKG_VERSION")));
+        inner.lifecycle(format!("Starting LanePivot {} with bundled WinDivert 2.2.2-A.", env!("CARGO_PKG_VERSION")));
     }
     let (mut server, name) = platform::Server::create().map_err(|error| format!("Could not create the worker pipes: {error}"))?;
     let process = platform::start_worker(helper, &["--desktop-worker".into(), name])
         .map_err(|error| format!("Could not launch the routing worker: {error}"))?;
+    engine.state.lock().unwrap().record(&format!("Routing worker PID {} launched.", platform::worker_id(&process)));
     let handshake = server.connect(&process).map_err(|error| format!("Could not connect to the routing worker: {error}"))
         .and_then(|()| send_profile(&mut server.control, START, profile).map_err(|error| format!("Could not send startup rules: {error}")));
     if let Err(error) = handshake {
@@ -387,6 +407,7 @@ fn start_engine(app: tauri::AppHandle, engine: State<'_, Engine>) -> Result<(), 
     inner.worker_active = true;
     inner.stopped_cleanly = false;
     inner.runtime = Runtime { state: Status::Starting, ..Runtime::default() };
+    inner.record(&format!("Start requested for routing session {generation}."));
     let worker_engine = engine.inner().clone();
     let result = thread::Builder::new().name("engine-session".into()).spawn(move || {
         let result = run_worker(&worker_engine, &helper, &profile, generation);
@@ -415,6 +436,7 @@ fn request_quit(app: &tauri::AppHandle) {
         let mut inner = engine.state.lock().unwrap();
         if inner.quitting { return; }
         inner.quitting = true;
+        inner.record("Quit requested from the system tray.");
         if !inner.worker_active {
             drop(inner);
             app.exit(0);
@@ -447,18 +469,18 @@ fn main() {
         .manage(updates::UpdateState::default())
         .setup(|app| {
             let handle = app.handle();
+            if let Ok(folder) = app.path().app_log_dir() {
+                handle.state::<Engine>().state.lock().unwrap().diagnostics = Some(diagnostics::Diagnostics::new(folder.join("diagnostics.log")));
+            }
             if let Ok(path) = profile_path(handle) {
                 if let Some(roaming) = path.parent().and_then(Path::parent) {
                     if let Err(error) = migrate_legacy_settings(&path, &roaming.join("com.routeforge.desktop/rules.json")) {
                         handle.state::<Engine>().state.lock().unwrap().fail(error);
                     }
                 }
-                if let Ok(profile) = load(&path) {
-                    platform::set_minimize_to_tray(profile.minimize_to_tray);
-                }
             }
             let window = app.get_webview_window("main").ok_or("Missing LanePivot window")?;
-            platform::install_tray_minimize(window.hwnd()?.0 as isize)?;
+            platform::install_close_to_tray(window.hwnd()?.0 as isize)?;
             let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
@@ -480,7 +502,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            dashboard, runtime_snapshot, list_adapters, save_workspace, start_engine, stop_engine, pick_executable, minimize_to_tray,
+            dashboard, runtime_snapshot, list_adapters, save_workspace, start_engine, stop_engine, pick_executable, open_diagnostic_log,
             list_import_profiles, import_profile, updates::check_startup_update, updates::install_update
         ])
         .run(tauri::generate_context!())
@@ -490,6 +512,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_survive_gui_exit_without_recording_connections() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("diagnostics.log");
+        let mut inner = Inner {
+            diagnostics: Some(diagnostics::Diagnostics::new(path.clone())),
+            ..Inner::default()
+        };
+        inner.runtime.state = Status::Stopping;
+        inner.push("TCP Discord → 203.0.113.1:443".into());
+        inner.push("WinDivertShutdown(RECV) succeeded.".into());
+        inner.push(STOPPED.into());
+        inner.finish_worker(true);
+        drop(inner);
+        let log = fs::read_to_string(path).unwrap();
+        assert!(log.contains("Z WinDivertShutdown(RECV) succeeded."));
+        assert!(log.contains("Routing stopped after driver and adapter cleanup."));
+        assert!(!log.contains("203.0.113.1"));
+    }
 
     #[test]
     fn stop_completes_only_after_clean_confirmation_and_worker_exit() {

@@ -315,6 +315,7 @@ pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str, 
         capture_packets(&divert, &policy, &bindings, [port4, port6], stop, &relay_stop, &mut udp_workers)
     })).unwrap_or_else(|_| Err(io::Error::other("Packet capture panicked.")));
 
+    eprintln!("WinDivert capture ended. Driver service before cleanup: {}.", services::driver_status());
     relay_stop.request();
     let mut relays = Ok(());
     for (index, listener) in listeners.into_iter().enumerate() {
@@ -329,7 +330,9 @@ pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str, 
     }
     let shutdown = stop.detach();
     if stop.requested() && shutdown.is_ok() { let _ = writeln!(io::stderr(), "WinDivertShutdown(RECV) succeeded."); }
-    let closed = Arc::try_unwrap(divert).map_err(|_| io::Error::other("A relay still holds a WinDivert reference.")).and_then(Divert::close);
+    let closed = Arc::try_unwrap(divert).map_err(|remaining| {
+        io::Error::other(format!("A relay still holds a WinDivert reference ({} handle owners).", Arc::strong_count(&remaining)))
+    }).and_then(Divert::close);
     if closed.is_ok() {
         let _ = writeln!(io::stderr(), "WinDivertClose succeeded after relay cleanup. Driver service: {}.", services::driver_status());
     }

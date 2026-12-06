@@ -5,7 +5,7 @@ import {
   SidebarMenuItem, SidebarProvider, Switch,
 } from "glisse";
 import {
-  Activity, ArrowDown, ArrowUp, ChevronDown, Download, EthernetPort, FolderOpen, Layers3,
+  Activity, ArrowDown, ArrowUp, Download, EthernetPort, FolderOpen, Layers3,
   PencilLine, Play, Plus, RefreshCw, Server, Settings2, Square, Trash2,
 } from "lucide-react";
 import * as api from "./api";
@@ -198,8 +198,6 @@ export function App() {
             </span>
           </div>
           <div className="actions">
-            {api.desktop && <Button icon={<ChevronDown />} aria-label="Minimize to tray" title="Minimize to tray"
-              onClick={() => void api.minimizeToTray().catch(reason => setError(String(reason)))} />}
             <Button icon={running ? <Square /> : <Play />} size="lg" loading={busy}
               disabled={!api.desktop || !data || (!running && (!canStart || saving))}
               onClick={() => void toggleEngine()}>{running ? "Stop" : "Start"}</Button>
@@ -230,7 +228,8 @@ export function App() {
         </>}
         {workspace && (page === "profiles" || page === "proxies") && <Library key={page} kind={page}
           workspace={workspace} locked={locked} saving={saving} onSave={saveWorkspace} />}
-        {data && page === "activity" && <ActivityPanel runtime={runtime} expanded />}
+        {data && page === "activity" && <ActivityPanel runtime={runtime} expanded
+          onOpenDiagnostics={api.desktop ? () => void api.openDiagnosticLog().catch(reason => setError(String(reason))) : undefined} />}
         {data && profile && workspace && page === "settings" && <Settings profile={profile} adapters={data.adapters}
           locked={locked} onChange={updateProfile} onRefresh={() => void refreshAdapters()}
           startupUpdates={workspace.check_updates_on_startup} onStartupUpdates={check_updates_on_startup => {
@@ -444,12 +443,7 @@ function Settings({ profile, adapters, locked, onChange, onRefresh, startupUpdat
     </Glass>
     <Glass className="panel settings">
       <h2>System tray</h2>
-      <label className="setting-toggle">
-        <span><strong>Minimize button hides to tray</strong>
-          <small>Closing the window always hides it and keeps routing active. Select Quit from the tray to stop routing and exit.</small></span>
-        <Switch checked={profile.minimize_to_tray} disabled={locked}
-          onCheckedChange={minimize_to_tray => onChange({ ...profile, minimize_to_tray })} />
-      </label>
+      <p>Close hides LanePivot to the tray and keeps routing active. Minimize sends it to the taskbar. Select Quit from the tray to stop routing and exit.</p>
     </Glass>
     <Glass className="panel settings">
       <h2>Updates</h2>
@@ -462,14 +456,19 @@ function Settings({ profile, adapters, locked, onChange, onRefresh, startupUpdat
   </div>;
 }
 
-function ActivityPanel({ runtime, expanded }: { runtime: Runtime; expanded?: boolean }) {
+function ActivityPanel({ runtime, expanded, onOpenDiagnostics }: {
+  runtime: Runtime; expanded?: boolean; onOpenDiagnostics?: () => void;
+}) {
   const [filter, setFilter] = useState("all");
   const logs = runtime.logs.filter(({ line }) => filter === "all" || line.toLowerCase().startsWith(filter + " "));
   const shown = logs.slice(expanded ? -300 : -8);
   return <Glass className="panel activity">
     <header className="activity-header">
       <h2>{expanded ? "Connection log" : "Live activity"}</h2>
-      <SegmentedControl aria-label="Protocol filter" items={filters} value={filter} onValueChange={setFilter} />
+      <div className="actions">
+        {onOpenDiagnostics && <Button icon={<FolderOpen />} onClick={onOpenDiagnostics}>Open diagnostic log</Button>}
+        <SegmentedControl aria-label="Protocol filter" items={filters} value={filter} onValueChange={setFilter} />
+      </div>
     </header>
     <div className={"log" + (expanded ? " expanded" : "")} aria-label="Recent connections">
       {shown.length ? shown.map(({ id, line }) => <div key={id}><code>{line}</code></div>)
