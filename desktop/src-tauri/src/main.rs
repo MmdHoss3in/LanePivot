@@ -8,7 +8,7 @@ mod updates;
 #[allow(dead_code)] // The GUI validates criteria. Only the worker matches packets.
 mod profile;
 
-use profile::{Profile, APPLIED, MAX_PROFILE_BYTES, READY, REJECTED, START, STOP, UPDATE};
+use profile::{Profile, APPLIED, MAX_PROFILE_BYTES, READY, REJECTED, START, STOP, STOPPED, UPDATE};
 use workspace::{Workspace, MAX_WORKSPACE_BYTES};
 use serde::Serialize;
 use std::{
@@ -52,6 +52,9 @@ struct Inner {
     sequence: u64,
     writer: Option<File>,
     pending: Option<mpsc::SyncSender<Result<(), String>>>,
+    worker_active: bool,
+    stopped_cleanly: bool,
+    quitting: bool,
 }
 
 impl Inner {
@@ -59,6 +62,9 @@ impl Inner {
         if line == READY {
             if self.runtime.state == Status::Starting { self.runtime.state = Status::Running; }
             self.log("Routing is ready.".into());
+        } else if line == STOPPED {
+            self.stopped_cleanly = true;
+            self.log("Routing stopped after driver and adapter cleanup.".into());
         } else if line == APPLIED {
             if let Some(reply) = self.pending.take() { let _ = reply.send(Ok(())); }
             self.log("Routing rules updated.".into());
@@ -91,6 +97,23 @@ impl Inner {
         self.pending = None;
         self.runtime.state = Status::Stopping;
         Ok(())
+    }
+
+    fn finish_worker(&mut self, exited: bool) {
+        match self.runtime.state {
+            Status::Stopping if exited && self.stopped_cleanly && self.runtime.error.is_none() => {
+                self.runtime.state = Status::Stopped;
+            }
+            Status::Error => {}
+            state => {
+                let fallback = if state == Status::Stopping {
+                    "The routing worker exited before confirming cleanup."
+                } else {
+                    "The routing worker closed its log unexpectedly."
+                };
+                self.fail(self.runtime.error.clone().unwrap_or_else(|| fallback.into()));
+            }
+        }
     }
 }
 
@@ -298,17 +321,23 @@ fn run_worker(engine: &Engine, helper: &Path, profile: &[u8], generation: u64) -
     {
         let mut inner = engine.state.lock().unwrap();
         if inner.generation != generation { return Ok(()); }
-        inner.log("Found LanePivot's bundled WinDivert runtime.".into());
+        if inner.quitting { return Ok(()); }
+        inner.log(format!("Starting LanePivot {} with bundled WinDivert 2.2.2-A.", env!("CARGO_PKG_VERSION")));
     }
     let (mut server, name) = platform::Server::create().map_err(|error| format!("Could not create the worker pipes: {error}"))?;
     let process = platform::start_worker(helper, &["--desktop-worker".into(), name])
         .map_err(|error| format!("Could not launch the routing worker: {error}"))?;
-    server.connect(&process).map_err(|error| format!("Could not connect to the routing worker: {error}"))?;
-    send_profile(&mut server.control, START, profile).map_err(|error| format!("Could not send startup rules: {error}"))?;
+    let handshake = server.connect(&process).map_err(|error| format!("Could not connect to the routing worker: {error}"))
+        .and_then(|()| send_profile(&mut server.control, START, profile).map_err(|error| format!("Could not send startup rules: {error}")));
+    if let Err(error) = handshake {
+        drop(server);
+        let _ = platform::worker_exited(&process, u32::MAX);
+        return Err(error);
+    }
     {
         let mut inner = engine.state.lock().unwrap();
         if inner.generation != generation { return Ok(()); }
-        inner.writer = Some(server.control);
+        if inner.quitting { drop(server.control); } else { inner.writer = Some(server.control); }
     }
     let watchdog = engine.clone();
     let _ = thread::Builder::new().name("engine-readiness".into()).spawn(move || {
@@ -330,17 +359,10 @@ fn run_worker(engine: &Engine, helper: &Path, profile: &[u8], generation: u64) -
         inner.writer = None;
         inner.pending = None;
     }
-    let exited = platform::worker_exited(&process, 2000);
+    let exited = platform::worker_exited(&process, u32::MAX);
     let mut inner = engine.state.lock().unwrap();
     if inner.generation == generation {
-        match inner.runtime.state {
-            Status::Stopping if exited && inner.runtime.error.is_none() => inner.runtime.state = Status::Stopped,
-            Status::Error => {}
-            _ => {
-                let error = inner.runtime.error.clone().unwrap_or_else(|| "The routing worker closed its log unexpectedly.".into());
-                inner.fail(error);
-            }
-        }
+        inner.finish_worker(exited);
     }
     Ok(())
 }
@@ -349,7 +371,7 @@ fn run_worker(engine: &Engine, helper: &Path, profile: &[u8], generation: u64) -
 fn start_engine(app: tauri::AppHandle, engine: State<'_, Engine>) -> Result<(), String> {
     let _save = engine.save_lock.try_lock().map_err(|_| "Wait for the profile to finish saving.")?;
     let mut inner = engine.state.lock().unwrap();
-    if matches!(inner.runtime.state, Status::Starting | Status::Running | Status::Stopping) {
+    if inner.worker_active || inner.quitting {
         return Err("The engine is already active.".into());
     }
     let profile = load(&profile_path(&app)?)?.routing_profile()?;
@@ -362,15 +384,20 @@ fn start_engine(app: tauri::AppHandle, engine: State<'_, Engine>) -> Result<(), 
     if !helper.is_file() { return Err("The LanePivot engine is missing. Reinstall LanePivot.".into()); }
     inner.generation += 1;
     let generation = inner.generation;
+    inner.worker_active = true;
+    inner.stopped_cleanly = false;
     inner.runtime = Runtime { state: Status::Starting, ..Runtime::default() };
     let worker_engine = engine.inner().clone();
     let result = thread::Builder::new().name("engine-session".into()).spawn(move || {
-        if let Err(error) = run_worker(&worker_engine, &helper, &profile, generation) {
-            let mut inner = worker_engine.state.lock().unwrap();
-            if inner.generation == generation { inner.fail(error); }
+        let result = run_worker(&worker_engine, &helper, &profile, generation);
+        let mut inner = worker_engine.state.lock().unwrap();
+        if inner.generation == generation {
+            inner.worker_active = false;
+            if let Err(error) = result { inner.fail(error); }
         }
     });
     if let Err(error) = result {
+        inner.worker_active = false;
         inner.fail(message(error));
         return Err("Could not start the routing worker.".into());
     }
@@ -380,6 +407,32 @@ fn start_engine(app: tauri::AppHandle, engine: State<'_, Engine>) -> Result<(), 
 #[tauri::command]
 fn stop_engine(engine: State<'_, Engine>) -> Result<(), String> {
     engine.state.lock().unwrap().stop()
+}
+
+fn request_quit(app: &tauri::AppHandle) {
+    let engine = app.state::<Engine>().inner().clone();
+    {
+        let mut inner = engine.state.lock().unwrap();
+        if inner.quitting { return; }
+        inner.quitting = true;
+        if !inner.worker_active {
+            drop(inner);
+            app.exit(0);
+            return;
+        }
+        inner.runtime.state = Status::Stopping;
+        inner.writer = None;
+        inner.pending = None;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            while engine.state.lock().unwrap().worker_active {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }).await;
+        app.exit(0);
+    });
 }
 
 fn restore_window(app: &tauri::AppHandle) {
@@ -413,7 +466,7 @@ fn main() {
             TrayIconBuilder::with_id("lanepivot").icon(icon).tooltip("LanePivot").menu(&menu).show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => restore_window(app),
-                    "quit" => app.exit(0),
+                    "quit" => request_quit(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -437,6 +490,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_completes_only_after_clean_confirmation_and_worker_exit() {
+        for (confirm, exited) in [(false, true), (true, false), (true, true)] {
+            let mut inner = Inner::default();
+            inner.runtime.state = Status::Stopping;
+            if confirm { inner.push(STOPPED.into()); }
+            assert!(inner.runtime.state == Status::Stopping);
+            inner.finish_worker(exited);
+            assert!(inner.runtime.state == if confirm && exited { Status::Stopped } else { Status::Error });
+        }
+    }
 
     #[test]
     fn migration_copies_legacy_settings_once() {

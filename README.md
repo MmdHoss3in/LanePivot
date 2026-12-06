@@ -136,6 +136,16 @@ test startup, routing, and Stop before publishing.
 
 ## Support
 
+If Start reports `FWP_E_IN_USE`, check the WinDivert and ProxyBridge service
+details shown in the error. If it names a running **ProxyBridge Service**,
+stop that service in Windows Services and try Start again. If the error
+continues, restart Windows and try LanePivot before starting other tools that
+use WinDivert.
+
+During a normal Stop, Activity reports whether the WinDivert handle and the
+routing worker were cleaned up. The shared WinDivert driver can remain loaded
+while other applications use it.
+
 Report issues in [GitHub Issues](https://github.com/MmdHoss3in/LanePivot/issues).
 Include the LanePivot version, your Windows version, the rule type, and the
 relevant Activity lines. Keep proxy credentials and private addresses out of

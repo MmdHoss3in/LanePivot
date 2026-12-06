@@ -161,7 +161,7 @@ fn stop_routing(engine: &Engine) -> Result<(), String> {
         }
     }
 
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         match engine.state.lock().unwrap().runtime.state {
             Status::Stopped => return Ok(()),

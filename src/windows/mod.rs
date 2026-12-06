@@ -5,24 +5,30 @@ mod owners;
 mod packet;
 pub(super) mod policy;
 mod relay;
+mod services;
+pub(crate) use divert::CaptureStop;
 
 use self::{
     divert::Divert,
     owners::Owners,
     packet::{Flow, Packet, Protocol},
     policy::{parse_proxy, Policy, Rule, SharedPolicy},
-    relay::{ProxyKind, Route},
+    relay::{ProxyKind, RelayStop, Route},
 };
 use std::{
     collections::HashMap,
     error::Error,
     ffi::OsString,
-    io,
+    io::{self, Write},
     net::{IpAddr, SocketAddr, TcpListener},
     path::PathBuf,
-    sync::{mpsc::{self, SyncSender, TrySendError}, Arc, Mutex},
-    thread,
+    sync::{mpsc::{self, SyncSender, TrySendError}, Arc, Mutex, OnceLock},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_NO_DATA, ERROR_OPERATION_ABORTED},
+    System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT},
 };
 
 const MAX_TCP: usize = 512;
@@ -98,34 +104,51 @@ impl Bindings {
 
 type SharedBindings = Arc<Mutex<Bindings>>;
 
-fn tcp_workers(listener: TcpListener, bindings: SharedBindings) -> io::Result<()> {
+fn tcp_workers(listener: TcpListener, bindings: SharedBindings, stop: Arc<RelayStop>, capture_stop: Arc<CaptureStop>) -> io::Result<JoinHandle<io::Result<()>>> {
+    listener.set_nonblocking(true)?;
     thread::Builder::new().name("tcp-accept".into()).spawn(move || {
-        for incoming in listener.incoming() {
-            let socket = match incoming {
-                Ok(socket) => socket,
-                Err(error) => { eprintln!("TCP listener: {error}"); break; }
+        let mut workers = Vec::new();
+        let mut result = Ok(());
+        while !stop.requested() {
+            let socket = match listener.accept() {
+                Ok((socket, _)) => socket,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(12));
+                    continue;
+                }
+                Err(error) => { result = Err(error); break; }
             };
+            if socket.set_nonblocking(false).is_err() { continue; }
             let (Ok(peer), Ok(local)) = (socket.peer_addr(), socket.local_addr()) else { continue; };
             let Some((flow, rule)) = bindings.lock().unwrap().claim(peer, local) else { continue; };
             let worker_bindings = Arc::clone(&bindings);
+            let worker_stop = Arc::clone(&stop);
+            workers.retain(|worker: &JoinHandle<()>| !worker.is_finished());
             let result = thread::Builder::new().spawn(move || {
                 let route = rule.route.as_ref().expect("TCP binding has a relay route");
-                if let Err(error) = relay::tcp(socket, flow.dst, route) {
-                    eprintln!("TCP {} {}: {error}", rule.name, flow.dst);
+                if let Err(error) = relay::tcp(socket, flow.dst, route, &worker_stop) {
+                    if !worker_stop.requested() { eprintln!("TCP {} {}: {error}", rule.name, flow.dst); }
                 }
                 if let Some(binding) = worker_bindings.lock().unwrap().by_port.get_mut(&peer.port()) {
                     binding.state = BindingState::Closed(Instant::now());
                 }
             });
-            if let Err(error) = result {
-                eprintln!("TCP worker: {error}");
-                if let Some(binding) = bindings.lock().unwrap().by_port.get_mut(&peer.port()) {
-                    binding.state = BindingState::Closed(Instant::now());
+            match result {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    eprintln!("TCP worker: {error}");
+                    if let Some(binding) = bindings.lock().unwrap().by_port.get_mut(&peer.port()) {
+                        binding.state = BindingState::Closed(Instant::now());
+                    }
                 }
             }
         }
-    })?;
-    Ok(())
+        if result.is_err() { capture_stop.request(); stop.request(); }
+        for worker in workers {
+            if worker.join().is_err() && result.is_ok() { result = Err(io::Error::other("TCP relay worker panicked.")); }
+        }
+        result
+    })
 }
 
 struct Settings {
@@ -239,29 +262,84 @@ struct UdpBinding {
     retry_after: Option<Instant>,
 }
 
+static CONSOLE_STOP: OnceLock<Arc<CaptureStop>> = OnceLock::new();
+
+unsafe extern "system" fn console_stop(event: u32) -> i32 {
+    if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+        if let Some(stop) = CONSOLE_STOP.get() { stop.request(); }
+        return 1;
+    }
+    0
+}
+
 pub fn run(args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     let settings = settings(args)?;
     let applications: Vec<_> = settings.rules.iter().map(|rule| rule.name.clone()).collect();
+    let stop = CONSOLE_STOP.get_or_init(|| Arc::new(CaptureStop::default()));
+    if unsafe { SetConsoleCtrlHandler(Some(console_stop), 1) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
     capture(&settings.dll, Policy::legacy(settings.rules).shared(), &format!(
         "Open {} now. Press Ctrl+C to stop.", applications.join(" and ")
-    ))
+    ), stop)
 }
 
-pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str) -> Result<(), Box<dyn Error>> {
+pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str, stop: &Arc<CaptureStop>) -> Result<(), Box<dyn Error>> {
+    if stop.requested() { return Ok(()); }
     let listener4 = relay::listener(false)?;
     let listener6 = relay::listener(true)?;
     let (port4, port6) = (listener4.local_addr()?.port(), listener6.local_addr()?.port());
     let filter = format!(
         "!impostor and !loopback and ((outbound and (tcp or udp)) or (inbound and tcp and ((ip and tcp.DstPort == {port4}) or (ipv6 and tcp.DstPort == {port6}))))"
     );
-    let divert = Arc::new(Divert::open(dll, &filter).map_err(|error|
-        io::Error::other(format!("WinDivert at {}: {error}. Run from an Administrator terminal.", dll.display()))
-    )?);
+    eprintln!("WinDivert driver service before opening capture: {}.", services::driver_status());
+    let divert = Arc::new(Divert::open(dll, &filter)?);
+    if let Some((major, minor)) = divert.version() {
+        eprintln!("WinDivertOpen succeeded (driver {major}.{minor}).");
+    } else {
+        eprintln!("WinDivertOpen succeeded (driver version unavailable).");
+    }
+    stop.attach(&divert);
     let bindings = Arc::new(Mutex::new(Bindings::default()));
-    tcp_workers(listener4, Arc::clone(&bindings))?;
-    tcp_workers(listener6, Arc::clone(&bindings))?;
-    policy.read().unwrap().log();
-    eprintln!("{ready}");
+    let relay_stop = Arc::new(RelayStop::default());
+    let mut listeners = Vec::new();
+    let mut udp_workers = Vec::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
+        for listener in [listener4, listener6] {
+            listeners.push(tcp_workers(listener, Arc::clone(&bindings), Arc::clone(&relay_stop), Arc::clone(stop))?);
+        }
+        if !stop.requested() {
+            policy.read().unwrap().log();
+            eprintln!("{ready}");
+        }
+        capture_packets(&divert, &policy, &bindings, [port4, port6], stop, &relay_stop, &mut udp_workers)
+    })).unwrap_or_else(|_| Err(io::Error::other("Packet capture panicked.")));
+
+    relay_stop.request();
+    let mut relays = Ok(());
+    for (index, listener) in listeners.into_iter().enumerate() {
+        match listener.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => relays = Err(io::Error::other(format!("TCP listener {}: {error}", index + 1))),
+            Err(_) => relays = Err(io::Error::other("TCP listener panicked.")),
+        }
+    }
+    for worker in udp_workers {
+        if worker.join().is_err() && relays.is_ok() { relays = Err(io::Error::other("UDP relay worker panicked.")); }
+    }
+    let shutdown = stop.detach();
+    if stop.requested() && shutdown.is_ok() { let _ = writeln!(io::stderr(), "WinDivertShutdown(RECV) succeeded."); }
+    let closed = Arc::try_unwrap(divert).map_err(|_| io::Error::other("A relay still holds a WinDivert reference.")).and_then(Divert::close);
+    if closed.is_ok() {
+        let _ = writeln!(io::stderr(), "WinDivertClose succeeded after relay cleanup. Driver service: {}.", services::driver_status());
+    }
+    result.and(relays).and(shutdown).and(closed).map_err(Into::into)
+}
+
+fn capture_packets(
+    divert: &Arc<Divert>, policy: &SharedPolicy, bindings: &SharedBindings, [port4, port6]: [u16; 2],
+    stop: &CaptureStop, relay_stop: &Arc<RelayStop>, udp_workers: &mut Vec<JoinHandle<()>>,
+) -> io::Result<()> {
     let mut owners = Owners::new();
     let mut packets = vec![0; 65576];
     let mut udp = HashMap::<Flow, UdpBinding>::new();
@@ -269,7 +347,14 @@ pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str) 
     let mut prune = Instant::now();
     let mut send_error = None;
     loop {
-        let (size, address) = divert.recv(&mut packets)?;
+        if stop.shutdown_failed() { break; }
+        let (size, address) = match divert.recv(&mut packets) {
+            Ok(packet) => packet,
+            Err(error) if stop.requested() && matches!(error.raw_os_error().map(|code| code as u32), Some(ERROR_NO_DATA | ERROR_OPERATION_ABORTED)) => break,
+            Err(error) => return Err(divert::api_error("WinDivertRecv", error)),
+        };
+        // Do not bypass Proxy or Block rules for the final queued packets.
+        if stop.requested() { continue; }
         let bytes = &mut packets[..size];
         let now = Instant::now();
         if now.duration_since(prune) >= Duration::from_secs(2) {
@@ -306,7 +391,7 @@ pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str) 
         if flow.protocol == Protocol::Tcp {
             let sequence = packet.new_tcp(bytes).then(|| packet.sequence(bytes));
             let tracked = bindings.lock().unwrap().existing(flow, sequence);
-            let new_route = |sequence| select_rule(&policy, &mut owners, flow)
+            let new_route = |sequence| select_rule(policy, &mut owners, flow)
                 .map(|rule| (sequence, rule));
             let port = if tracked.is_some() {
                 tracked
@@ -334,7 +419,7 @@ pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str) 
             }
             continue;
         }
-        let Some(rule) = select_rule(&policy, &mut owners, flow) else {
+        let Some(rule) = select_rule(policy, &mut owners, flow) else {
             udp.remove(&flow);
             blocked_udp.remove(&flow);
             reinject(&divert, bytes, address, false, &mut send_error);
@@ -360,19 +445,21 @@ pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str) 
             continue;
         }
         if !udp.contains_key(&flow) {
-            if udp.len() >= MAX_UDP { continue; }
+            udp_workers.retain(|worker| !worker.is_finished());
+            if udp.len() >= MAX_UDP || udp_workers.len() >= MAX_UDP { continue; }
             let (queue, receiver) = mpsc::sync_channel(64);
             let worker_route = route.clone();
-            let worker_divert = Arc::clone(&divert);
+            let worker_divert = Arc::clone(divert);
+            let worker_stop = Arc::clone(relay_stop);
             let label = rule.name.clone();
             let result = thread::Builder::new().spawn(move || {
-                if let Err(error) = relay::udp(flow, worker_route, worker_divert, address.inbound(ipv6), receiver) {
-                    eprintln!("UDP {label} {}: {error}", flow.dst);
+                if let Err(error) = relay::udp(flow, worker_route, worker_divert, address.inbound(ipv6), receiver, &worker_stop) {
+                    if !worker_stop.requested() { eprintln!("UDP {label} {}: {error}", flow.dst); }
                 }
             });
-            if let Err(error) = result {
-                eprintln!("UDP worker: {error}");
-                continue;
+            match result {
+                Ok(worker) => udp_workers.push(worker),
+                Err(error) => { eprintln!("UDP worker: {error}"); continue; }
             }
             eprintln!("UDP {} → {}", rule.name, flow.dst);
             udp.insert(flow, UdpBinding {
@@ -388,6 +475,7 @@ pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str) 
             }
         }
     }
+    Ok(())
 }
 
 fn reinject(divert: &Divert, bytes: &mut [u8], address: divert::Address, modified: bool, last_error: &mut Option<Instant>) {

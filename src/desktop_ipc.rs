@@ -1,7 +1,7 @@
 use std::{fs, io, os::windows::io::AsRawHandle, path::{Path, PathBuf}};
 use crate::{
-    profile::{Profile, APPLIED, MAX_PROFILE_BYTES, READY, REJECTED, START, STOP, UPDATE},
-    windows::{metrics::Metrics, policy::Policy},
+    profile::{Profile, APPLIED, MAX_PROFILE_BYTES, READY, REJECTED, START, STOP, STOPPED, UPDATE},
+    windows::{CaptureStop, metrics::Metrics, policy::Policy},
 };
 use std::sync::Mutex;
 
@@ -57,13 +57,14 @@ pub fn worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     }
     let initial = read_profile(&mut control)?;
     let metrics = Arc::new(Mutex::new(Metrics::default()));
-    let stop_metrics = Arc::clone(&metrics);
+    let stop = Arc::new(CaptureStop::default());
+    let control_stop = Arc::clone(&stop);
     let (updates, incoming) = mpsc::sync_channel(1);
-    thread::Builder::new().name("desktop-control".into()).spawn(move || {
+    let control_thread = thread::Builder::new().name("desktop-control".into()).spawn(move || {
         let mut command = [0];
-        let exit = loop {
-            if control.read_exact(&mut command).is_err() || command[0] == STOP { break 0; }
-            if command[0] != UPDATE { break 1; }
+        let result = loop {
+            if control.read_exact(&mut command).is_err() || command[0] == STOP { break Ok(()); }
+            if command[0] != UPDATE { break Err(io::Error::other("Invalid routing control command.")); }
             match read_profile(&mut control) {
                 Ok(profile) => {
                     if updates.try_send(profile).is_err() {
@@ -72,20 +73,20 @@ pub fn worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
                 }
                 Err(error) => {
                     let _ = writeln!(io::stderr(), "{REJECTED}{error}");
-                    break 1;
+                    break Err(error);
                 }
             }
         };
-        if let Err(error) = finish_metrics(&stop_metrics) {
-            let _ = writeln!(io::stderr(), "Error: {error}");
-            std::process::exit(1);
-        }
-        std::process::exit(exit);
+        drop(updates);
+        control_stop.request();
+        result
     })?;
     // Keep the output handle alive while reporting failures from startup and capture.
     let run = || -> Result<(), Box<dyn std::error::Error>> {
+        if stop.requested() { return Ok(()); }
         let driver = bundled_runtime()?;
         let policy = Policy::compile(&initial, None)?.shared();
+        if stop.requested() { return Ok(()); }
         let mut current_order = initial.adapter_order;
         metrics.lock().unwrap().apply(&current_order)?;
         if current_order.len() >= 2 { eprintln!("Windows metrics applied to ranked adapters."); }
@@ -124,10 +125,17 @@ pub fn worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         })?;
         let settings = policy.clone();
         let update_metrics = Arc::clone(&metrics);
-        thread::Builder::new().name("profile-updates".into()).spawn(move || {
-            for profile in incoming {
+        let update_stop = Arc::clone(&stop);
+        let update_thread = thread::Builder::new().name("profile-updates".into()).spawn(move || {
+            while !update_stop.requested() {
+                let profile = match incoming.recv_timeout(Duration::from_millis(100)) {
+                    Ok(profile) => profile,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                };
                 let previous = settings.read().unwrap().clone();
                 let updated = Policy::compile(&profile, Some(&previous)).and_then(|next| {
+                    if update_stop.requested() { return Err("Routing is stopping.".into()); }
                     if profile.adapter_order != current_order {
                         update_metrics.lock().unwrap().apply(&profile.adapter_order)?;
                         if profile.adapter_order.len() >= 2 {
@@ -150,15 +158,24 @@ pub fn worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
                 }
             }
         })?;
-        crate::windows::capture(&driver, policy, READY)
+        let captured = crate::windows::capture(&driver, policy, READY, &stop);
+        stop.request();
+        let updated = update_thread.join().map_err(|_| io::Error::other("The routing profile worker panicked."));
+        captured.and(updated.map_err(Into::into))
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
         .unwrap_or_else(|_| Err("The routing worker stopped unexpectedly.".into()));
     // Capture can fail after Windows has accepted the metrics.
     let cleanup = finish_metrics(&metrics);
+    let result = result.and_then(|()| {
+        control_thread.join().map_err(|_| io::Error::other("The routing control worker panicked."))??;
+        Ok(())
+    });
     if let Err(error) = &result { let _ = writeln!(io::stderr(), "Error: {error}"); }
     if let Err(error) = &cleanup { let _ = writeln!(io::stderr(), "Error: {error}"); }
-    result.and(cleanup.map_err(Into::into))
+    result.and(cleanup.map_err(Into::into))?;
+    let _ = writeln!(io::stderr(), "{STOPPED}");
+    Ok(())
 }
 
 fn finish_metrics(metrics: &Mutex<Metrics>) -> Result<(), String> {

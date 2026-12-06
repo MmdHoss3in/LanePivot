@@ -1,10 +1,11 @@
 use super::{divert::{Address, Divert}, packet::{udp_reply, Flow}};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
+    collections::HashMap,
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
     os::windows::io::AsRawSocket,
-    sync::{mpsc::{Receiver, RecvTimeoutError}, Arc},
+    sync::{mpsc::{Receiver, RecvTimeoutError}, Arc, Mutex, atomic::{AtomicBool, Ordering}},
     thread,
     time::{Duration, Instant},
 };
@@ -12,6 +13,43 @@ use std::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(12);
+const TCP_POLL: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+pub(super) struct RelayStop {
+    stopped: AtomicBool,
+    tcp: Mutex<HashMap<usize, TcpStream>>,
+}
+
+impl RelayStop {
+    pub fn requested(&self) -> bool { self.stopped.load(Ordering::Acquire) }
+
+    pub fn request(&self) {
+        let tcp = self.tcp.lock().unwrap();
+        self.stopped.store(true, Ordering::Release);
+        for socket in tcp.values() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn track(&self, stream: &TcpStream) -> io::Result<TrackedSocket<'_>> {
+        let mut tcp = self.tcp.lock().unwrap();
+        if self.requested() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
+        let cloned = stream.try_clone()?;
+        let id = cloned.as_raw_socket() as usize;
+        tcp.insert(id, cloned);
+        Ok(TrackedSocket { stop: self, id })
+    }
+}
+
+struct TrackedSocket<'a> {
+    stop: &'a RelayStop,
+    id: usize,
+}
+
+impl Drop for TrackedSocket<'_> {
+    fn drop(&mut self) { self.stop.tcp.lock().unwrap().remove(&self.id); }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyKind { Socks5, Http, Https }
@@ -150,8 +188,10 @@ fn http_connect(stream: &mut (impl Read + Write), destination: SocketAddr) -> io
     Ok(())
 }
 
-pub fn tcp(mut local: TcpStream, dest: SocketAddr, route: &Route) -> io::Result<()> {
+pub(super) fn tcp(mut local: TcpStream, dest: SocketAddr, route: &Route, stop: &RelayStop) -> io::Result<()> {
+    let _local = stop.track(&local)?;
     let mut upstream = tcp_socket(route.proxy.as_ref().map_or(dest, |proxy| proxy.address), route.interface)?;
+    let _upstream = stop.track(&upstream)?;
     if route.proxy.is_none() {
         if let Ok(source) = upstream.local_addr() {
             eprintln!("TCP direct {source} → {dest}");
@@ -166,28 +206,33 @@ pub fn tcp(mut local: TcpStream, dest: SocketAddr, route: &Route) -> io::Result<
                 let mut tls = connector.connect(&proxy.host, upstream)
                     .map_err(|error| invalid(format!("HTTPS proxy TLS handshake: {error}")))?;
                 http_connect(&mut tls, dest)?;
-                return pump_tls(local, tls);
+                return pump_tls(local, tls, stop);
             }
         }
     }
-    upstream.set_read_timeout(None)?;
-    upstream.set_write_timeout(None)?;
+    for socket in [&local, &upstream] {
+        socket.set_read_timeout(Some(TCP_POLL))?;
+        socket.set_write_timeout(Some(TCP_POLL))?;
+    }
     let mut local_read = local.try_clone()?;
     let mut remote_write = upstream.try_clone()?;
-    let outgoing = thread::Builder::new().spawn(move || {
-        let result = io::copy(&mut local_read, &mut remote_write);
-        let _ = remote_write.shutdown(Shutdown::Write);
-        if result.is_err() { let _ = local_read.shutdown(Shutdown::Both); }
-        result
+    let (transmitted, received) = thread::scope(|scope| -> io::Result<_> {
+        let outgoing = thread::Builder::new().spawn_scoped(scope, move || {
+            let result = copy_tcp(&mut local_read, &mut remote_write, stop);
+            let _ = remote_write.shutdown(Shutdown::Write);
+            if result.is_err() { let _ = local_read.shutdown(Shutdown::Both); }
+            result
+        })?;
+        let received = copy_tcp(&mut upstream, &mut local, stop);
+        let _ = local.shutdown(Shutdown::Write);
+        if received.is_err() {
+            let _ = local.shutdown(Shutdown::Both);
+            let _ = upstream.shutdown(Shutdown::Both);
+        }
+        let transmitted = outgoing.join().map_err(|_| io::Error::other("TCP worker stopped"))?;
+        Ok((transmitted?, received?))
     })?;
-    let received = io::copy(&mut upstream, &mut local);
-    let _ = local.shutdown(Shutdown::Write);
-    if received.is_err() {
-        let _ = local.shutdown(Shutdown::Both);
-        let _ = upstream.shutdown(Shutdown::Both);
-    }
-    let transmitted = outgoing.join().map_err(|_| io::Error::other("TCP worker stopped"))?;
-    eprintln!("TCP {dest}: sent {} B / received {} B", transmitted?, received?);
+    eprintln!("TCP {dest}: sent {transmitted} B / received {received} B");
     Ok(())
 }
 
@@ -195,13 +240,38 @@ fn temporary(err: &io::Error) -> bool {
     matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
 }
 
-fn pump_tls(mut local: TcpStream, mut tls: native_tls::TlsStream<TcpStream>) -> io::Result<()> {
+fn copy_tcp(source: &mut TcpStream, destination: &mut TcpStream, stop: &RelayStop) -> io::Result<u64> {
+    let mut buffer = [0; 32768];
+    let mut written = 0;
+    while !stop.requested() {
+        let size = match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(size) => size,
+            Err(error) if temporary(&error) => continue,
+            Err(_) if stop.requested() => break,
+            Err(error) => return Err(error),
+        };
+        let mut pending = &buffer[..size];
+        while !pending.is_empty() && !stop.requested() {
+            match destination.write(pending) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(size) => { written += size as u64; pending = &pending[size..]; }
+                Err(error) if temporary(&error) => {}
+                Err(_) if stop.requested() => break,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(written)
+}
+
+fn pump_tls(mut local: TcpStream, mut tls: native_tls::TlsStream<TcpStream>, stop: &RelayStop) -> io::Result<()> {
     local.set_read_timeout(Some(POLL))?;
     local.set_write_timeout(Some(CONNECT_TIMEOUT))?;
     tls.get_ref().set_read_timeout(Some(POLL))?;
     let mut buffer = [0; 16384];
     let mut sending = true;
-    loop {
+    while !stop.requested() {
         if sending {
             match local.read(&mut buffer) {
                 Ok(0) => { tls.shutdown()?; sending = false; }
@@ -217,6 +287,7 @@ fn pump_tls(mut local: TcpStream, mut tls: native_tls::TlsStream<TcpStream>) -> 
             Err(error) => return Err(error),
         }
     }
+    Ok(())
 }
 
 fn udp_socket(destination: SocketAddr, interface: Option<u32>) -> io::Result<UdpSocket> {
@@ -228,9 +299,11 @@ fn udp_socket(destination: SocketAddr, interface: Option<u32>) -> io::Result<Udp
     Ok(socket.into())
 }
 
-pub fn udp(flow: Flow, route: Route, divert: Arc<Divert>, address: Address, queue: Receiver<Vec<u8>>) -> io::Result<()> {
+pub(super) fn udp(flow: Flow, route: Route, divert: Arc<Divert>, address: Address, queue: Receiver<Vec<u8>>, stop: &RelayStop) -> io::Result<()> {
+    if stop.requested() { return Ok(()); }
     let (socket, control) = if let Some(proxy) = &route.proxy {
         let mut control = tcp_socket(proxy.address, route.interface)?;
+        let _handshake = stop.track(&control)?;
         let mut relay = socks(&mut control, 3, SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0))?;
         if relay.port() == 0 { return Err(invalid("SOCKS5 returned a zero UDP relay port")); }
         if relay.ip().is_unspecified() { relay.set_ip(proxy.address.ip()); }
@@ -248,7 +321,7 @@ pub fn udp(flow: Flow, route: Route, divert: Arc<Divert>, address: Address, queu
     let mut sent = 0u64;
     let mut received = 0u64;
     let mut totals = Instant::now();
-    while last_activity.elapsed() < UDP_IDLE {
+    while !stop.requested() && last_activity.elapsed() < UDP_IDLE {
         let send = |payload: Vec<u8>| -> io::Result<u64> {
             if control.is_some() {
                 let mut framed = vec![0, 0, 0];
@@ -303,4 +376,37 @@ pub fn udp(flow: Flow, route: Route, divert: Arc<Divert>, address: Address, queu
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, sync::mpsc};
+
+    #[test]
+    fn stopping_closes_both_sides_of_an_active_tcp_relay() {
+        let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = server.local_addr().unwrap();
+        let mut client = TcpStream::connect(relay.local_addr().unwrap()).unwrap();
+        let (accepted, _) = relay.accept().unwrap();
+        let stop = Arc::new(RelayStop::default());
+        let relay_stop = Arc::clone(&stop);
+        let (done, completed) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = tcp(accepted, destination, &Route { interface: None, proxy: None }, &relay_stop);
+            let _ = done.send(result);
+        });
+        let (mut upstream, _) = server.accept().unwrap();
+        upstream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client.write_all(b"test").unwrap();
+        let mut payload = [0; 4];
+        let received = upstream.read_exact(&mut payload);
+        stop.request();
+        assert!(completed.recv_timeout(Duration::from_secs(2)).is_ok());
+        worker.join().unwrap();
+        received.unwrap();
+        assert_eq!(&payload, b"test");
+        assert!(stop.tcp.lock().unwrap().is_empty());
+    }
 }

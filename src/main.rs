@@ -85,6 +85,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("Found LanePivot's installed WinDivert runtime at {}", dll.display());
             Ok(())
         }
+        Some("--version" | "-V") => {
+            println!("LanePivot {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         None | Some("--help" | "-h") => {
             println!("LanePivot — Windows TCP/UDP router");
             println!("  run --direct --interface <alias> [--test-edge] [--windivert-dll <path>]");

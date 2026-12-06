@@ -6,6 +6,7 @@ pub const START: u8 = b'R';
 pub const UPDATE: u8 = b'U';
 pub const STOP: u8 = b'S';
 pub const READY: &str = "\x1eLanePivot ready";
+pub const STOPPED: &str = "\x1eLanePivot stopped";
 pub const APPLIED: &str = "\x1eLanePivot applied";
 pub const REJECTED: &str = "\x1eLanePivot rejected: ";
 

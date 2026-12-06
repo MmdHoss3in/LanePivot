@@ -15,3 +15,16 @@ Use <code>npm run dev</code> for the browser preview with synthetic data. Use
 <code>npm run build</code> for the TypeScript and Vite production build. With the
 worker staged, run Cargo tests in <code>desktop/src-tauri</code> for migration,
 import, profile persistence and release metadata validation.
+
+## Driver restart check
+
+The engine unit tests cover repeated cancellation and stopping an active TCP
+relay. With WinDivert already loaded, the following optional Administrator
+PowerShell check opens and closes 100 handles while alternating between idle
+receive and synthetic loopback UDP. It leaves the driver service and other
+network services in their existing state.
+
+```powershell
+$env:LANEPIVOT_TEST_WINDIVERT_DLL = 'C:\Program Files\LanePivot\engine\WinDivert.dll'
+cargo test --locked native_win_divert_reopens -- --ignored
+```
