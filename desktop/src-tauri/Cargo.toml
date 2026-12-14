@@ -1,9 +1,10 @@
 [package]
 name = "lanepivot-desktop"
-version = "0.5.4"
+version = "0.6.0"
 edition = "2021"
 
 [build-dependencies]
+sha2 = "0.11"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]

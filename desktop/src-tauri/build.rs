@@ -1,7 +1,13 @@
 use std::{env, fs, path::{Path, PathBuf}};
+use sha2::{Digest, Sha256};
 
 fn main() {
     tauri_build::build();
+    let worker = "resources/lanepivot-engine/lanepivot.exe";
+    println!("cargo:rerun-if-changed={worker}");
+    let hash = Sha256::digest(fs::read(worker).expect("Run desktop/stage-engine.ps1 first"));
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    println!("cargo:rustc-env=LANEPIVOT_WORKER_SHA256={hex}");
 
     // NSIS installs the driver separately so upgrades can keep an identical loaded copy.
     // Keep an adjacent driver for Cargo and Tauri development builds, too.

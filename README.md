@@ -44,9 +44,11 @@ and runs its WinDivert packet capture in a separate elevated worker.
 
 ## Install
 
-1. Use **Windows 11 x64** with Microsoft Edge WebView2 Runtime. The installer
-   includes a WebView2 bootstrapper for systems that need the runtime.
-2. Download **LanePivot_…_x64-setup.exe** from
+1. Use **Windows 11 x64**. For a fresh PC or a network that cannot reach
+   Microsoft, choose **LanePivot_…_x64-offline-setup.exe** when available.
+   It contains the Microsoft WebView2 standalone runtime. The smaller
+   **LanePivot_…_x64-setup.exe** downloads a bootstrapper if WebView2 is missing.
+2. Download your preferred installer from
    [GitHub Releases](https://github.com/MmdHoss3in/LanePivot/releases/latest).
    Use the SHA-256 file in the release to check the download. The installer
    requests Administrator approval for a machine-wide install and includes the
@@ -54,6 +56,13 @@ and runs its WinDivert packet capture in a separate elevated worker.
    sources for importing rules.
 3. Open LanePivot. The first time you click **Start**, approve the Windows
    prompt for its routing worker. WinDivert loads its driver on demand.
+   For proxy rules, start your own proxy service first. A local address such as
+   127.0.0.1 refers to the PC running LanePivot. A Direct rule needs no proxy.
+
+If Windows reports a missing WebView2Loader.dll, run the full installer again
+and select **Add/Reinstall components** for the same version. The loader belongs
+beside the desktop executable. Copying that executable alone will not work.
+Check Windows Security protection history if a file disappears after setup.
 
 If you used RouteForge, quit its routing session before opening LanePivot.
 On first launch, LanePivot copies the saved profiles, proxies, rules and
@@ -92,6 +101,10 @@ connection, add a Direct rule for that process above any broad Proxy rules.
   while routing, stopping, or quitting returns managed adapters to Automatic.
   Forced termination of the elevated worker or loss of power can interrupt that
   cleanup.
+- If a ranked adapter is unavailable, priority changes pause. A rule requiring
+  an unavailable adapter blocks matching traffic. LanePivot checks for recovery
+  every five seconds. This also applies to the primary route for unmatched
+  traffic if you opted into it.
 
 ## Updates
 
@@ -129,12 +142,41 @@ WinDivert x64 files, pass its directory as <code>-WinDivertDirectory</code>.
 To preview the interface with example data, run <code>npm run dev</code> from
 <code>desktop</code>.
 
+For the x64 GNU build, use the same target for the desktop tests and bundle.
+Run the following from the desktop directory after staging the engine.
+
+```powershell
+npm run tauri build -- --target x86_64-pc-windows-gnu --bundles nsis
+$env:PATH = "$(Resolve-Path .\src-tauri\target\x86_64-pc-windows-gnu\release);$env:PATH"
+cargo test --manifest-path .\src-tauri\Cargo.toml --release --locked --target x86_64-pc-windows-gnu
+.\build-offline.ps1 -WebViewInstaller 'C:\Downloads\MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
+```
+
+Use the [Microsoft x64 standalone installer](https://go.microsoft.com/fwlink/?linkid=2124701).
+The script checks its Microsoft signature, reuses the generated NSIS template,
+and places both packages and SHA-256 checksums in the project's release folder.
+Keep the smaller installer available under the standard filename for automatic updates.
+
 To publish an update, tag a stable release such as <code>v0.5.1</code> and attach
 the matching <code>LanePivot_0.5.1_x64-setup.exe</code> as a GitHub Release asset.
 The updater uses GitHub's published SHA-256 asset digest. Run the Rust tests and
 test startup, routing, and Stop before publishing.
 
 ## Support
+
+Open **Diagnostics → Verify files** to check the engine and WinDivert files
+without loading the driver. **Run test** checks the selected saved proxy using
+Windows default routing. It requests a TCP tunnel to 1.1.1.1 on port 443 and,
+for SOCKS5, a DNS reply for example.com via 1.1.1.1 on UDP port 53. A blocked
+test destination can fail even when other destinations work. This test does
+not validate a particular app rule or a Discord voice server.
+
+**Export report** opens a local text file containing version information,
+integrity status, routing state and counters. Review it before sharing.
+If the UI cannot start, check
+<code>%LOCALAPPDATA%\com.lanepivot.desktop\logs\diagnostics.log</code>.
+Missing loader errors can occur before Windows starts the application.
+
 
 If Start reports `FWP_E_IN_USE`, check the WinDivert and ProxyBridge service
 details shown in the error. If it names a running **ProxyBridge Service**,

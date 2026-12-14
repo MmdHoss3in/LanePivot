@@ -30,6 +30,10 @@ export type Adapter = { name: string; ipv4: string[]; ipv6: string[] };
 export type Runtime = {
   state: "stopped" | "starting" | "running" | "stopping" | "error";
   error?: string;
+  unavailable: number;
+  unreachable: number;
+  limited_tcp: boolean;
+  udp_drops: [number, number, number];
   logs: { id: number; line: string }[];
 };
 export type NamedProfile = { id: string; name: string; rules: Rule[] };
@@ -49,7 +53,7 @@ export type ImportReport = { added: number; duplicates: number; skipped: string[
 type ImportResult = { workspace: Workspace; report: ImportReport };
 
 export const desktop = isTauri();
-export const stopped: Runtime = { state: "stopped", logs: [] };
+export const stopped: Runtime = { state: "stopped", logs: [], unavailable: 0, unreachable: 0, limited_tcp: false, udp_drops: [0, 0, 0] };
 export const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 export const newRule = (): Rule => ({
   id: newId(),
@@ -93,6 +97,9 @@ export const importProfile = (source: ImportSource, selected: string, revision: 
 export const adapters = () => invoke<Adapter[]>("list_adapters");
 export const pickExecutable = () => invoke<string | null>("pick_executable");
 export const openDiagnosticLog = () => invoke<void>("open_diagnostic_log");
+export const checkInstallation = () => invoke<string>("check_installation");
+export const testProxy = (id: string) => invoke<string>("test_proxy", { id });
+export const exportDiagnostics = () => invoke<string>("export_diagnostics");
 export const start = () => invoke<void>("start_engine");
 export const stop = () => invoke<void>("stop_engine");
 export const checkStartupUpdate = () => invoke<{ version: string } | null>("check_startup_update");

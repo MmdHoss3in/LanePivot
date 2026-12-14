@@ -58,7 +58,78 @@ pub enum ProxyKind { Socks5, Http, Https }
 pub struct Proxy {
     pub kind: ProxyKind,
     pub host: String,
-    pub address: SocketAddr,
+    pub addresses: Vec<SocketAddr>,
+}
+
+type Endpoint = (String, u16, Option<u32>);
+
+#[derive(Default)]
+struct ProxyHealth {
+    failed: HashMap<Endpoint, bool>,
+}
+
+impl ProxyHealth {
+    fn count(&self) -> usize { self.failed.values().filter(|&&failed| failed).count() }
+
+    fn activate(&mut self, endpoints: impl Iterator<Item = Endpoint>) {
+        self.failed = endpoints.map(|key| {
+            let failed = self.failed.get(&key).copied().unwrap_or(false);
+            (key, failed)
+        }).collect();
+    }
+
+    fn update(&mut self, key: &Endpoint, failed: bool) -> bool {
+        // A connection started on a previous profile can finish after a switch.
+        let Some(old) = self.failed.get_mut(key) else { return false; };
+        std::mem::replace(old, failed) != failed
+    }
+}
+
+// Each worker has one active policy. Keep only the endpoints it still uses.
+static HEALTH: std::sync::LazyLock<Mutex<ProxyHealth>> = std::sync::LazyLock::new(Default::default);
+
+pub(super) fn activate_proxies<'a>(routes: impl Iterator<Item = &'a Route>) {
+    let mut health = HEALTH.lock().unwrap();
+    let previous = health.count();
+    health.activate(routes.filter_map(|route| Some(route.proxy.as_ref()?.endpoint(route.interface))));
+    if health.count() != previous { let _ = writeln!(io::stderr(), "Unreachable proxy endpoints: {}", health.count()); }
+}
+
+impl Proxy {
+    fn endpoint(&self, interface: Option<u32>) -> Endpoint {
+        (self.host.to_ascii_lowercase(), self.addresses[0].port(), interface)
+    }
+
+    pub fn has_loopback(&self) -> bool {
+        self.addresses.iter().any(|a| crate::profile::normalize_ip(a.ip()).is_loopback())
+    }
+
+    fn connect(&self, interface: Option<u32>, stop: &RelayStop) -> io::Result<TcpStream> {
+        let result = self.try_addresses(interface, stop);
+        if !stop.requested() {
+            let mut health = HEALTH.lock().unwrap();
+            if health.update(&self.endpoint(interface), result.is_err()) {
+                let _ = writeln!(io::stderr(), "Unreachable proxy endpoints: {}", health.count());
+            }
+        }
+        result
+    }
+
+    fn try_addresses(&self, interface: Option<u32>, stop: &RelayStop) -> io::Result<TcpStream> {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let mut last = io::Error::other("No proxy addresses available");
+        for (index, address) in self.addresses.iter().enumerate() {
+            if stop.requested() { return Err(io::ErrorKind::Interrupted.into()); }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break; }
+            let attempts = (self.addresses.len() - index).min(4) as u32;
+            match tcp_socket(*address, interface, remaining / attempts) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = error,
+            }
+        }
+        Err(io::Error::new(last.kind(), format!("Cannot reach proxy on any resolved address: {last}")))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,9 +158,9 @@ pub fn socket(ipv6: bool, udp: bool, interface: Option<u32>) -> io::Result<Socke
     Ok(socket)
 }
 
-fn tcp_socket(address: SocketAddr, interface: Option<u32>) -> io::Result<TcpStream> {
+fn tcp_socket(address: SocketAddr, interface: Option<u32>, timeout: Duration) -> io::Result<TcpStream> {
     let socket = socket(address.is_ipv6(), false, interface)?;
-    socket.connect_timeout(&address.into(), CONNECT_TIMEOUT)?;
+    socket.connect_timeout(&address.into(), timeout)?;
     let stream: TcpStream = socket.into();
     stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
     stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
@@ -190,7 +261,10 @@ fn http_connect(stream: &mut (impl Read + Write), destination: SocketAddr) -> io
 
 pub(super) fn tcp(mut local: TcpStream, dest: SocketAddr, route: &Route, stop: &RelayStop) -> io::Result<()> {
     let _local = stop.track(&local)?;
-    let mut upstream = tcp_socket(route.proxy.as_ref().map_or(dest, |proxy| proxy.address), route.interface)?;
+    let mut upstream = match &route.proxy {
+        Some(proxy) => proxy.connect(route.interface, stop)?,
+        None => tcp_socket(dest, route.interface, CONNECT_TIMEOUT)?,
+    };
     let _upstream = stop.track(&upstream)?;
     if route.proxy.is_none() {
         if let Ok(source) = upstream.local_addr() {
@@ -290,6 +364,15 @@ fn pump_tls(mut local: TcpStream, mut tls: native_tls::TlsStream<TcpStream>, sto
     Ok(())
 }
 
+fn associate(control: &mut TcpStream) -> io::Result<SocketAddr> {
+    let peer = control.peer_addr()?;
+    let any = if peer.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+    let mut relay = socks(control, 3, SocketAddr::new(any, 0))?;
+    if relay.port() == 0 { return Err(invalid("SOCKS5 returned a zero UDP relay port")); }
+    if relay.ip().is_unspecified() { relay.set_ip(peer.ip()); }
+    Ok(relay)
+}
+
 fn udp_socket(destination: SocketAddr, interface: Option<u32>) -> io::Result<UdpSocket> {
     let socket = socket(destination.is_ipv6(), true, interface)?;
     let any = if destination.is_ipv6() { "::" } else { "0.0.0.0" };
@@ -299,14 +382,60 @@ fn udp_socket(destination: SocketAddr, interface: Option<u32>) -> io::Result<Udp
     Ok(socket.into())
 }
 
+// Only run on explicit request. A successful UDP ASSOCIATE alone is not
+// evidence that datagrams and their replies make the round trip.
+pub(super) fn probe(proxy: &Proxy) -> String {
+    let stop = RelayStop::default();
+    let tcp = || -> io::Result<()> {
+        let dest = SocketAddr::from(([1, 1, 1, 1], 443));
+        let mut stream = proxy.connect(None, &stop)?;
+        match proxy.kind {
+            ProxyKind::Socks5 => socks(&mut stream, 1, dest).map(|_| ()),
+            ProxyKind::Http => http_connect(&mut stream, dest),
+            ProxyKind::Https => {
+                let mut tls = native_tls::TlsConnector::new().map_err(io::Error::other)?
+                    .connect(&proxy.host, stream).map_err(io::Error::other)?;
+                http_connect(&mut tls, dest)
+            }
+        }
+    };
+    let udp = || -> io::Result<()> {
+        let mut control = proxy.connect(None, &stop)?;
+        let socket = udp_socket(associate(&mut control)?, None)?;
+        socket.set_nonblocking(false)?;
+        socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+        let dest = SocketAddr::from(([1, 1, 1, 1], 53));
+        let mut query = vec![0, 0, 0];
+        ip_bytes(dest, &mut query);
+        let id = socket.local_addr()?.port().to_be_bytes();
+        query.extend(id);
+        query.extend_from_slice(b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01");
+        socket.send(&query)?;
+        let mut reply = [0; 2048];
+        let n = socket.recv(&mut reply)?;
+        if n < 22 || reply[..12] != query[..12] || reply[12] & 0x80 == 0 {
+            return Err(invalid("Unexpected SOCKS5 DNS response"));
+        }
+        Ok(())
+    };
+    let describe = |result: io::Result<()>| match result {
+        Ok(()) => "passed".to_string(),
+        Err(error) => format!("failed ({error})"),
+    };
+    thread::scope(|scope| {
+        let check = scope.spawn(tcp);
+        let datagram = if proxy.kind == ProxyKind::Socks5 { describe(udp()) } else { "unsupported by HTTP CONNECT".into() };
+        let stream = describe(check.join().unwrap_or_else(|_| Err(invalid("Probe stopped"))));
+        format!("TCP CONNECT {stream}\nUDP round trip {datagram}")
+    })
+}
+
 pub(super) fn udp(flow: Flow, route: Route, divert: Arc<Divert>, address: Address, queue: Receiver<Vec<u8>>, stop: &RelayStop) -> io::Result<()> {
     if stop.requested() { return Ok(()); }
     let (socket, control) = if let Some(proxy) = &route.proxy {
-        let mut control = tcp_socket(proxy.address, route.interface)?;
+        let mut control = proxy.connect(route.interface, stop)?;
         let _handshake = stop.track(&control)?;
-        let mut relay = socks(&mut control, 3, SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0))?;
-        if relay.port() == 0 { return Err(invalid("SOCKS5 returned a zero UDP relay port")); }
-        if relay.ip().is_unspecified() { relay.set_ip(proxy.address.ip()); }
+        let relay = associate(&mut control)?;
         control.set_nonblocking(true)?;
         (udp_socket(relay, route.interface)?, Some(control))
     } else {
@@ -382,6 +511,31 @@ pub(super) fn udp(flow: Flow, route: Route, divert: Arc<Divert>, address: Addres
 mod tests {
     use super::*;
     use std::{net::TcpListener, sync::mpsc};
+
+    #[test]
+    fn profile_change_discards_old_proxy_failures_and_late_results() {
+        let a = ("localhost".into(), 1080, None);
+        let b = ("localhost".into(), 8080, Some(4));
+        let mut health = ProxyHealth::default();
+        health.activate([a.clone(), b.clone()].into_iter());
+        assert!(health.update(&a, true));
+        assert!(health.update(&b, true));
+        health.activate([b.clone()].into_iter());
+        assert_eq!(health.count(), 1);
+        assert!(!health.update(&a, true));
+        assert!(health.update(&b, false));
+        assert_eq!(health.count(), 0);
+    }
+
+    #[test]
+    fn proxy_falls_back_to_the_next_resolved_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let good = listener.local_addr().unwrap();
+        let proxy = Proxy { kind: ProxyKind::Socks5, host: "localhost".into(),
+            addresses: vec!["127.0.0.1:0".parse().unwrap(), good] };
+        let stream = proxy.connect(None, &RelayStop::default()).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), good);
+    }
 
     #[test]
     fn stopping_closes_both_sides_of_an_active_tcp_relay() {

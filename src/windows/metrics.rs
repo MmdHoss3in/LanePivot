@@ -66,7 +66,11 @@ impl Metrics {
             if !found { return Err(format!("Adapter '{name}' has no Windows IP interface to configure.")); }
         }
         for target in self.managed.iter().filter(|target| !selected.contains(&target.interface)) {
-            let row = read_row(target)?.ok_or_else(|| format!("Cannot reset the metric for {target}. The interface is unavailable."))?;
+            let Some(row) = read_row(target)? else {
+                // Preserve ownership for restoration when a removed USB adapter returns.
+                managed.push(target.clone());
+                continue;
+            };
             changes.push(Change { target: target.clone(), before: Metric::from_row(&row), after: Metric::Automatic });
         }
 

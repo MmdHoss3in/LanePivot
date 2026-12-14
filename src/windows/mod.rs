@@ -13,7 +13,7 @@ use self::{
     owners::Owners,
     packet::{Flow, Packet, Protocol},
     policy::{parse_proxy, Policy, Rule, SharedPolicy},
-    relay::{ProxyKind, RelayStop, Route},
+    relay::{Proxy, ProxyKind, RelayStop, Route},
 };
 use std::{
     collections::HashMap,
@@ -51,9 +51,19 @@ struct Bindings {
     by_flow: HashMap<Flow, u16>,
     by_port: HashMap<u16, Binding>,
     last_port: u16,
+    live: usize,
 }
 
 impl Bindings {
+    fn close(&mut self, port: u16) {
+        if let Some(binding) = self.by_port.get_mut(&port) {
+            if !matches!(binding.state, BindingState::Closed(_)) {
+                binding.state = BindingState::Closed(Instant::now());
+                self.live -= 1;
+            }
+        }
+    }
+
     fn prune(&mut self, now: Instant) {
         self.by_port.retain(|port, binding| {
             let keep = match binding.state {
@@ -61,6 +71,7 @@ impl Bindings {
                 BindingState::Closed(since) => now.duration_since(since) < TCP_END_TIMEOUT,
                 BindingState::Active => true,
             };
+            if !keep && matches!(binding.state, BindingState::Pending(_)) { self.live -= 1; }
             if !keep && self.by_flow.get(&binding.flow) == Some(port) { self.by_flow.remove(&binding.flow); }
             keep
         });
@@ -77,7 +88,9 @@ impl Bindings {
     }
 
     fn insert(&mut self, flow: Flow, sequence: u32, ingress: divert::Address, rule: Arc<Rule>) -> Option<u16> {
-        if self.by_port.len() >= MAX_TCP { return None; }
+        // Keep reverse mappings for late FINs without charging them to live sessions.
+        if self.live >= MAX_TCP || self.by_port.len() >= 65536 - 20000 { return None; }
+        self.live += 1;
         loop {
             self.last_port = if self.last_port < 20000 || self.last_port == u16::MAX {
                 20000
@@ -129,17 +142,13 @@ fn tcp_workers(listener: TcpListener, bindings: SharedBindings, stop: Arc<RelayS
                 if let Err(error) = relay::tcp(socket, flow.dst, route, &worker_stop) {
                     if !worker_stop.requested() { eprintln!("TCP {} {}: {error}", rule.name, flow.dst); }
                 }
-                if let Some(binding) = worker_bindings.lock().unwrap().by_port.get_mut(&peer.port()) {
-                    binding.state = BindingState::Closed(Instant::now());
-                }
+                worker_bindings.lock().unwrap().close(peer.port());
             });
             match result {
                 Ok(worker) => workers.push(worker),
                 Err(error) => {
                     eprintln!("TCP worker: {error}");
-                    if let Some(binding) = bindings.lock().unwrap().by_port.get_mut(&peer.port()) {
-                        binding.state = BindingState::Closed(Instant::now());
-                    }
+                    bindings.lock().unwrap().close(peer.port());
                 }
             }
         }
@@ -217,7 +226,7 @@ fn settings(args: Vec<OsString>) -> Result<Settings, Box<dyn Error>> {
         return Err("--edge-direct requires a Discord --proxy rule".into());
     }
     if let Some((alias, _)) = &interface {
-        if proxy.as_ref().is_some_and(|proxy| proxy.address.ip().is_loopback()) {
+        if proxy.as_ref().is_some_and(Proxy::has_loopback) {
             return Err("A loopback proxy has no physical interface. Set its remote egress in the proxy client, or omit --interface.".into());
         }
         label.push_str(&format!(" via {alias}"));
@@ -256,6 +265,7 @@ fn routed_ip(ip: IpAddr) -> bool {
 }
 
 struct UdpBinding {
+    finished: Arc<std::sync::atomic::AtomicU8>,
     rule: Arc<Rule>,
     queue: SyncSender<Vec<u8>>,
     last_send: Instant,
@@ -286,9 +296,19 @@ pub fn run(args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
 
 pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str, stop: &Arc<CaptureStop>) -> Result<(), Box<dyn Error>> {
     if stop.requested() { return Ok(()); }
-    let listener4 = relay::listener(false)?;
-    let listener6 = relay::listener(true)?;
-    let (port4, port6) = (listener4.local_addr()?.port(), listener6.local_addr()?.port());
+    let mut sockets = Vec::new();
+    let mut ports = [0u16; 2];
+    for (index, port) in ports.iter_mut().enumerate() {
+        match relay::listener(index == 1) {
+            Ok(listener) => {
+                *port = listener.local_addr()?.port();
+                sockets.push(listener);
+            }
+            Err(error) => eprintln!("IPv{} TCP relay unavailable: {error}. Matching redirected TCP will be blocked.", 4 + index * 2),
+        }
+    }
+    if sockets.is_empty() { return Err("Cannot open either TCP relay. Check Windows networking and retry.".into()); }
+    let [port4, port6] = ports;
     let filter = format!(
         "!impostor and !loopback and ((outbound and (tcp or udp)) or (inbound and tcp and ((ip and tcp.DstPort == {port4}) or (ipv6 and tcp.DstPort == {port6}))))"
     );
@@ -305,7 +325,7 @@ pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str, 
     let mut listeners = Vec::new();
     let mut udp_workers = Vec::new();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
-        for listener in [listener4, listener6] {
+        for listener in sockets {
             listeners.push(tcp_workers(listener, Arc::clone(&bindings), Arc::clone(&relay_stop), Arc::clone(stop))?);
         }
         if !stop.requested() {
@@ -339,6 +359,26 @@ pub(super) fn capture(dll: &std::path::Path, policy: SharedPolicy, ready: &str, 
     result.and(relays).and(shutdown).and(closed).map_err(Into::into)
 }
 
+#[derive(Default)]
+struct UdpDrops {
+    totals: [u64; 3],
+    reported: [u64; 3],
+}
+
+impl UdpDrops {
+    fn flush(&mut self, mut output: impl Write) {
+        if self.totals == self.reported { return; }
+        let [capacity, full, unavailable] = self.totals;
+        if writeln!(output, "UDP drops: {capacity} capacity, {full} queue full, {unavailable} unavailable").is_ok() {
+            self.reported = self.totals;
+        }
+    }
+}
+
+impl Drop for UdpDrops {
+    fn drop(&mut self) { self.flush(io::stderr()); }
+}
+
 fn capture_packets(
     divert: &Arc<Divert>, policy: &SharedPolicy, bindings: &SharedBindings, [port4, port6]: [u16; 2],
     stop: &CaptureStop, relay_stop: &Arc<RelayStop>, udp_workers: &mut Vec<JoinHandle<()>>,
@@ -347,6 +387,7 @@ fn capture_packets(
     let mut packets = vec![0; 65576];
     let mut udp = HashMap::<Flow, UdpBinding>::new();
     let mut blocked_udp = HashMap::<Flow, Instant>::new();
+    let mut drops = UdpDrops::default();
     let mut prune = Instant::now();
     let mut send_error = None;
     loop {
@@ -362,7 +403,12 @@ fn capture_packets(
         let now = Instant::now();
         if now.duration_since(prune) >= Duration::from_secs(2) {
             bindings.lock().unwrap().prune(now);
-            udp.retain(|_, entry| now.duration_since(entry.last_send) < Duration::from_secs(125));
+            udp.retain(|_, entry| match entry.finished.load(std::sync::atomic::Ordering::Acquire) {
+                0 => true,
+                1 => now.duration_since(entry.last_send) < Duration::from_secs(2),
+                _ => false,
+            });
+            drops.flush(io::stderr());
             blocked_udp.retain(|_, since| now.duration_since(*since) < Duration::from_secs(30));
             prune = now;
         }
@@ -376,7 +422,7 @@ fn capture_packets(
         let flow = packet.flow;
         let ipv6 = flow.src.is_ipv6();
         let relay_port = if ipv6 { port6 } else { port4 };
-        if flow.protocol == Protocol::Tcp && flow.src.port() == relay_port {
+        if flow.protocol == Protocol::Tcp && relay_port != 0 && flow.src.port() == relay_port {
             let saved = bindings.lock().unwrap().by_port.get(&flow.dst.port()).and_then(|entry| {
                 (entry.flow.src.ip() == flow.src.ip() && entry.flow.dst.ip() == flow.dst.ip())
                     .then_some((entry.flow, entry.ingress))
@@ -407,6 +453,7 @@ fn capture_packets(
                     reinject(&divert, bytes, address, false, &mut send_error);
                     continue;
                 }
+                if relay_port == 0 { continue; }
                 eprintln!("TCP {} → {}", rule.name, flow.dst);
                 let Some(port) = bindings.lock().unwrap().insert(flow, sequence, address.inbound(ipv6), rule) else {
                     eprintln!("TCP {}: relay capacity reached", flow.dst);
@@ -429,7 +476,12 @@ fn capture_packets(
             continue;
         };
         if udp.get(&flow).is_some_and(|binding| {
-            binding.rule != rule || binding.retry_after.is_some_and(|retry| now >= retry)
+            binding.rule != rule || binding.retry_after.map_or_else(
+                || match binding.finished.load(std::sync::atomic::Ordering::Acquire) {
+                    0 => false,
+                    1 => now.duration_since(binding.last_send) >= Duration::from_secs(2),
+                    _ => true,
+                }, |retry| now >= retry)
         }) {
             udp.remove(&flow);
         }
@@ -449,35 +501,54 @@ fn capture_packets(
         }
         if !udp.contains_key(&flow) {
             udp_workers.retain(|worker| !worker.is_finished());
-            if udp.len() >= MAX_UDP || udp_workers.len() >= MAX_UDP { continue; }
+            if udp.len() >= MAX_UDP {
+                udp.retain(|_, entry| entry.finished.load(std::sync::atomic::Ordering::Acquire) == 0);
+            }
+            if udp.len() >= MAX_UDP || udp_workers.len() >= MAX_UDP { drops.totals[0] += 1; continue; }
             let (queue, receiver) = mpsc::sync_channel(64);
             let worker_route = route.clone();
             let worker_divert = Arc::clone(divert);
             let worker_stop = Arc::clone(relay_stop);
             let label = rule.name.clone();
+            let finished = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let done = finished.clone();
             let result = thread::Builder::new().spawn(move || {
                 if let Err(error) = relay::udp(flow, worker_route, worker_divert, address.inbound(ipv6), receiver, &worker_stop) {
+                    done.store(1, std::sync::atomic::Ordering::Release);
                     if !worker_stop.requested() { eprintln!("UDP {label} {}: {error}", flow.dst); }
+                } else {
+                    done.store(2, std::sync::atomic::Ordering::Release);
                 }
             });
             match result {
                 Ok(worker) => udp_workers.push(worker),
-                Err(error) => { eprintln!("UDP worker: {error}"); continue; }
+                Err(error) => { drops.totals[2] += 1; eprintln!("UDP worker: {error}"); continue; }
             }
             eprintln!("UDP {} → {}", rule.name, flow.dst);
             udp.insert(flow, UdpBinding {
-                rule, queue, last_send: now, retry_after: None,
+                rule, queue, finished, last_send: now, retry_after: None,
             });
         }
         if let Some(entry) = udp.get_mut(&flow) {
-            if entry.retry_after.is_some() { continue; }
+            if entry.retry_after.is_some() { drops.totals[2] += 1; continue; }
             entry.last_send = now;
             let payload = bytes[packet.transport + 8..packet.end].to_vec();
-            if let Err(TrySendError::Disconnected(_)) = entry.queue.try_send(payload) {
-                entry.retry_after = Some(now + Duration::from_secs(2));
+            match entry.queue.try_send(payload) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => drops.totals[1] += 1,
+                Err(TrySendError::Disconnected(_)) => {
+                    drops.totals[2] += 1;
+                    entry.retry_after = Some(now + Duration::from_secs(2));
+                }
             }
         }
     }
+    Ok(())
+}
+
+pub fn check_proxy(url: &str) -> Result<(), Box<dyn Error>> {
+    let proxy = parse_proxy(url)?;
+    println!("{}", relay::probe(&proxy));
     Ok(())
 }
 
@@ -493,6 +564,20 @@ fn reinject(divert: &Divert, bytes: &mut [u8], address: divert::Address, modifie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_udp_report_includes_drops_since_last_periodic_report() {
+        let mut counts = UdpDrops::default();
+        let mut output = Vec::new();
+        counts.totals[1] = 4;
+        counts.flush(&mut output);
+        counts.flush(&mut output);
+        counts.totals[2] = 1;
+        counts.flush(&mut output);
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert_eq!(text.lines().last(), Some("UDP drops: 0 capacity, 4 queue full, 1 unavailable"));
+    }
 
     #[test]
     fn skips_proxy_rules_for_local_proxy_owners_and_matching_proxy_endpoints() {
@@ -520,6 +605,24 @@ mod tests {
             flow.dst = "203.0.113.1:1080".parse().unwrap();
             assert_eq!(remote_first.select("browser.exe", flow).unwrap().name, "Local proxy");
         }
+    }
+
+    #[test]
+    fn closed_tcp_bindings_do_not_exhaust_the_live_budget() {
+        let rule = Arc::new(Rule::legacy("A", "*", Route { interface: Some(5), proxy: None }, String::new()).unwrap());
+        let mut table = Bindings::default();
+        let flow = Flow { src: "192.0.2.2:40000".parse().unwrap(), dst: "203.0.113.8:443".parse().unwrap(), protocol: Protocol::Tcp };
+        for i in 0..MAX_TCP {
+            let flow = Flow { src: SocketAddr::new(flow.src.ip(), i as u16 + 40000), ..flow };
+            table.insert(flow, 1, divert::Address::default(), rule.clone()).unwrap();
+        }
+        assert!(table.insert(flow, 2, divert::Address::default(), rule.clone()).is_none());
+        table.close(20000);
+        table.close(20000);
+        assert!(table.insert(flow, 2, divert::Address::default(), rule).is_some());
+        assert_eq!(table.live, MAX_TCP);
+        table.prune(Instant::now() + TCP_END_TIMEOUT);
+        assert_eq!(table.live, 0);
     }
 
     #[test]
@@ -553,6 +656,30 @@ mod tests {
         for (port, expected) in [(edge_port, &edge), (discord_port, &discord)] {
             let (_, actual) = bindings.claim(SocketAddr::new(address.ip(), port), local).unwrap();
             assert!(Arc::ptr_eq(&actual, expected));
+        }
+    }
+
+    #[test]
+    fn missing_adapter_blocks_only_its_matching_rule_and_pauses_metrics() {
+        use crate::profile::{Action, AdapterSelection, Profile, Rule as UserRule, RuleProtocol};
+        let alias = "LanePivot-test-absent-60fad763";
+        let missing = UserRule {
+            id: "1".into(), name: "Game".into(), enabled: true, applications: "game.exe".into(),
+            hosts: "*".into(), ports: "*".into(), protocol: RuleProtocol::Both, action: Action::Direct,
+            proxy: String::new(), proxy_id: None, adapter: AdapterSelection::Named(alias.into()),
+        };
+        let fallback = UserRule {
+            id: "2".into(), name: "Others".into(), applications: "*".into(),
+            adapter: AdapterSelection::Default, ..missing.clone()
+        };
+        let config = Profile { rules: vec![missing, fallback], adapter_order: vec![alias.into(), "missing-two".into()], ..Default::default() };
+        let policy = Policy::compile(&config, None).unwrap();
+        assert!(policy.needs_refresh());
+        assert!(policy.metric_order(&config).is_empty());
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            let flow = Flow { src: "192.0.2.2:40000".parse().unwrap(), dst: "203.0.113.8:443".parse().unwrap(), protocol };
+            assert!(policy.select("game.exe", flow).unwrap().route.is_none());
+            assert!(policy.select("browser.exe", flow).unwrap().route.is_some());
         }
     }
 

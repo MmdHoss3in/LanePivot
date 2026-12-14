@@ -80,6 +80,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(windows)]
         Some("--desktop-worker") => desktop_ipc::worker(args),
         #[cfg(windows)]
+        Some("--test-proxy") => windows::check_proxy(&args.next().ok_or("Missing proxy")?.to_string_lossy()),
+        #[cfg(windows)]
         Some("--check-desktop-runtime") => {
             let dll = desktop_ipc::bundled_runtime()?;
             println!("Found LanePivot's installed WinDivert runtime at {}", dll.display());

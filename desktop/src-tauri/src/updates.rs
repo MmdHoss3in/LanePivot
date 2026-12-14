@@ -145,7 +145,7 @@ fn download_and_launch(release: &Release, engine: &Engine) -> Result<(), String>
     Ok(())
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(super) fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -274,6 +274,23 @@ mod tests {
                 "digest": digest
             }]
         })).unwrap()
+    }
+
+    #[test]
+    fn dual_installer_release_selects_the_standard_update_only() {
+        let current = Version::parse("0.5.4").unwrap();
+        let digest = serde_json::json!(format!("sha256:{}", "a".repeat(64)));
+        let mut data: serde_json::Value = serde_json::from_slice(&manifest("v0.6.0", "github.com", digest)).unwrap();
+        let mut offline = data["assets"][0].clone();
+        offline["name"] = "LanePivot_0.6.0_x64-offline-setup.exe".into();
+        offline["size"] = 303_000_000.into();
+        let assets = data["assets"].as_array_mut().unwrap();
+        assets.insert(0, offline);
+        let update = available_release(&serde_json::to_vec(&data).unwrap(), &current).unwrap();
+        assert_eq!(update.version, "0.6.0");
+        assert!(update.url.as_str().ends_with("/LanePivot_0.6.0_x64-setup.exe"));
+        data["assets"].as_array_mut().unwrap().pop();
+        assert!(available_release(&serde_json::to_vec(&data).unwrap(), &current).is_none());
     }
 
     #[test]

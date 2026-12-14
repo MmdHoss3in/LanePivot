@@ -5,6 +5,10 @@ Identical license texts are grouped together. The Windows build also includes
 Microsoft's WebView2 Loader from the redistributable WebView2 SDK:
 https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution
 
+The offline setup also includes Microsoft's WebView2 Evergreen Standalone
+Installer for x64. Microsoft distributes and updates the WebView2 Runtime.
+https://developer.microsoft.com/microsoft-edge/webview2/
+
 Runtime dependencies
 --------------------
 npm @tauri-apps/api 2.13.0 — Apache-2.0 OR MIT

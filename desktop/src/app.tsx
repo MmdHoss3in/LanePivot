@@ -6,7 +6,7 @@ import {
 } from "glisse";
 import {
   Activity, ArrowDown, ArrowUp, Download, EthernetPort, FolderOpen, Layers3,
-  PencilLine, Play, Plus, RefreshCw, Server, Settings2, Square, Trash2,
+  PencilLine, Play, Plus, RefreshCw, Server, Settings2, Square, Trash2, Stethoscope,
 } from "lucide-react";
 import * as api from "./api";
 import type { Adapter, AdapterSelection, Profile, Rule, Runtime, SavedProxy, Workspace } from "./api";
@@ -17,6 +17,7 @@ const pages = [
   { value: "profiles", label: "Profiles", icon: FolderOpen },
   { value: "proxies", label: "Proxies", icon: Server },
   { value: "activity", label: "Activity", icon: Activity },
+  { value: "diagnostics", label: "Diagnostics", icon: Stethoscope },
   { value: "settings", label: "Settings", icon: Settings2 },
 ] as const;
 type Page = (typeof pages)[number]["value"];
@@ -178,7 +179,7 @@ export function App() {
                 <SidebarMenuItem key={value}>
                   <SidebarMenuButton isActive={page === value} onClick={() => {
                     setPage(value);
-                    if (value === "settings") void refreshAdapters();
+                    if (value === "settings" || value === "diagnostics") void refreshAdapters();
                   }}>
                     <Icon aria-hidden="true" /> {label}
                   </SidebarMenuButton>
@@ -210,6 +211,14 @@ export function App() {
           </div>
         </header>
         {(error || runtime.error) && <div role="alert" className="error">{error || runtime.error}</div>}
+        {running && (runtime.unavailable > 0 || runtime.unreachable > 0 || runtime.limited_tcp) &&
+          <div className="error" role="status">
+            {runtime.unavailable > 0 && <div>{runtime.unavailable} unavailable route(s). Matching traffic is blocked until recovery.</div>}
+            {runtime.unreachable > 0 && <div>Proxy connection failed. Check your proxy in Diagnostics.</div>}
+            {runtime.limited_tcp && <div>One TCP address family is unavailable. See Activity for details.</div>}
+          </div>}
+        {data && workspace && profile && page === "diagnostics" &&
+          <Diagnostics runtime={runtime} adapters={data.adapters} profile={profile} proxies={workspace.proxies} onRefresh={() => void refreshAdapters()} />}
         {!data && !error && <p role="status">Loading LanePivot…</p>}
         {profile && workspace && page === "rules" && <>
           <label className="active-profile-picker">Profile
@@ -390,6 +399,78 @@ function RuleTable({ profile, proxies, locked, onEdit, onDelete, onChange }: {
         </table>
       </div>}
   </Glass>;
+}
+
+function Diagnostics({ runtime, adapters, profile, proxies, onRefresh }: {
+  runtime: Runtime; adapters: Adapter[]; profile: Profile; proxies: SavedProxy[]; onRefresh: () => void;
+}) {
+  const [selected, setSelected] = useState(proxies[0]?.id ?? "");
+  const [busy, setBusy] = useState("");
+  const [result, setResult] = useState<Record<string, string>>({});
+  const targetNames = new Set([...profile.adapter_order, ...profile.rules.flatMap(r =>
+    r.enabled && r.action !== "block" && r.adapter.kind === "named" ? [r.adapter.name] : [])]);
+  const missing = [...targetNames].filter(name => !adapters.some(a => a.name.toLowerCase() === name.toLowerCase()));
+  async function check(key: string, action: () => Promise<string>) {
+    setBusy(key);
+    setResult(prev => ({ ...prev, [key]: "Checking…" }));
+    try {
+      const text = await action();
+      setResult(prev => ({ ...prev, [key]: text }));
+    } catch (reason) {
+      setResult(prev => ({ ...prev, [key]: String(reason) }));
+    } finally { setBusy(""); }
+  }
+  const disabled = !!busy || !api.desktop;
+  return <div className="settings-stack diagnostics">
+    <Glass className="panel settings">
+      <header className="activity-header">
+        <h2>Installation</h2>
+        <Button icon={<RefreshCw />} loading={busy === "files"} disabled={disabled}
+          onClick={() => void check("files", api.checkInstallation)}>Verify files</Button>
+      </header>
+      <p role="status">{result.files || "Check WebView2, the routing engine and both WinDivert files without loading the driver."}</p>
+    </Glass>
+    <Glass className="panel settings">
+      <header className="activity-header">
+        <h2>Network adapters</h2>
+        <Button icon={<RefreshCw />} disabled={disabled} onClick={onRefresh}>Refresh</Button>
+      </header>
+      <p role="status">{adapters.length} active · {missing.length ? "Unavailable — " + missing.join(", ") : "All selected adapters available"}</p>
+      <div className="adapter-list">{adapters.map(a => <div className="adapter-row" key={a.name}>
+        <EthernetPort aria-hidden="true" /><div>{a.name}</div>
+        <span>{[a.ipv4.length && "IPv4", a.ipv6.length && "IPv6"].filter(Boolean).join(" · ") || "No IP address"}</span>
+      </div>)}</div>
+    </Glass>
+    <Glass className="panel settings">
+      <h2>Proxy connectivity</h2>
+      {proxies.length ? <>
+        <div className="activity-header">
+          <label className="active-profile-picker">Proxy
+            <select value={selected} disabled={disabled} onChange={event => {
+              setSelected(event.target.value);
+              setResult(prev => ({ ...prev, proxy: "" }));
+            }}>{proxies.map(p => <option value={p.id} key={p.id}>{p.name}</option>)}</select>
+          </label>
+          <Button icon={<Play />} variant="filled" disabled={disabled} loading={busy === "proxy"}
+            onClick={() => void check("proxy", () => api.testProxy(selected))}>Run test</Button>
+        </div>
+        <p>Uses the Windows default route to reach the saved proxy. Tests TCP CONNECT to 1.1.1.1 on port 443. SOCKS5 also sends an example.com DNS query to 1.1.1.1 on UDP port 53.</p>
+        {result.proxy && <output role="status">{result.proxy}</output>}
+      </> : <p>Add a saved proxy in Proxies to run a connection test.</p>}
+    </Glass>
+    <Glass className="panel settings">
+      <h2>Session report</h2>
+      <p>UDP drops · {runtime.udp_drops[0]} capacity · {runtime.udp_drops[1]} queue full · {runtime.udp_drops[2]} unavailable</p>
+      <p>The report excludes names, addresses, rules and traffic logs.</p>
+      <div className="actions">
+        <Button icon={<FolderOpen />} disabled={disabled} onClick={() => void check("export", async () => {
+          await api.openDiagnosticLog(); return "Local log opened.";
+        })}>Open local log</Button>
+        <Button icon={<Download />} disabled={disabled} onClick={() => void check("export", api.exportDiagnostics)}>Export report</Button>
+      </div>
+      {result.export && <output role="status">{result.export}</output>}
+    </Glass>
+  </div>;
 }
 
 function Settings({ profile, adapters, locked, onChange, onRefresh, startupUpdates, onStartupUpdates }: {

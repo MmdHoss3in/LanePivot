@@ -51,6 +51,38 @@
     Pop $0
 !macroend
 
+; Compare against trusted setup resources without running installed code as admin.
+!define LANEPIVOT_ENGINE_DIR "${__FILEDIR__}\..\resources\lanepivot-engine"
+!macro LanePivotCompareInstalledFile RelativePath SourcePath
+  SetOutPath "$PLUGINSDIR"
+  File "/oname=lanepivot-check.bin" "${SourcePath}"
+  SetOutPath "$INSTDIR"
+  nsExec::Exec /TIMEOUT=15000 '"$SYSDIR\fc.exe" /B "$INSTDIR\${RelativePath}" "$PLUGINSDIR\lanepivot-check.bin"'
+  Pop $0
+  Delete "$PLUGINSDIR\lanepivot-check.bin"
+  ${If} $0 != "0"
+    DetailPrint "Could not verify ${RelativePath}"
+    IfSilent +2
+    MessageBox MB_OK|MB_ICONSTOP "Setup could not verify ${RelativePath}. Close LanePivot from the tray, check Windows Security protection history and run Setup again to repair the installation."
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  Push $0
+  !searchreplace LANEPIVOT_LOADER "${MAINBINARYSRCPATH}" "${MAINBINARYNAME}.exe" "WebView2Loader.dll"
+  !insertmacro LanePivotCompareInstalledFile "${MAINBINARYNAME}.exe" "${MAINBINARYSRCPATH}"
+  ; GNU targets ship a loader DLL. MSVC may link the loader statically.
+  !if /FileExists "${LANEPIVOT_LOADER}"
+    !insertmacro LanePivotCompareInstalledFile "WebView2Loader.dll" "${LANEPIVOT_LOADER}"
+  !endif
+  !insertmacro LanePivotCompareInstalledFile "engine\lanepivot.exe" "${LANEPIVOT_ENGINE_DIR}\lanepivot.exe"
+  !insertmacro LanePivotCompareInstalledFile "engine\WinDivert.dll" "${LANEPIVOT_ENGINE_DIR}\WinDivert.dll"
+  !insertmacro LanePivotCompareInstalledFile "engine\WinDivert64.sys" "${LANEPIVOT_BUNDLED_DRIVER}"
+  Pop $0
+!macroend
+
 !macro NSIS_HOOK_POSTUNINSTALL
   ; Do not schedule deletion at reboot. A fresh install could already be there.
   Delete "$INSTDIR\engine\WinDivert64.sys"

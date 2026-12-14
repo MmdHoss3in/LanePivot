@@ -28,10 +28,15 @@ pub fn interface_luid(alias: &str) -> io::Result<u64> {
 }
 
 pub fn interface_index(alias: &str) -> io::Result<u32> {
+    use windows_sys::Win32::NetworkManagement::{IpHelper::{GetIfEntry2, MIB_IF_ROW2}, Ndis::IfOperStatusUp};
     let luid = interface_luid(alias)?;
     let mut index = 0;
     let status = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
     if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
+    let mut row = MIB_IF_ROW2 { InterfaceIndex: index, ..Default::default() };
+    let status = unsafe { GetIfEntry2(&mut row) };
+    if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
+    if row.OperStatus != IfOperStatusUp { return Err(io::Error::other("Adapter is disconnected")); }
     Ok(index)
 }
 

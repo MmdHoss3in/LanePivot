@@ -19,16 +19,35 @@ pub fn bundled_runtime() -> io::Result<PathBuf> {
 }
 
 fn runtime_in(directory: &Path) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
     // Keep the DLL and signed driver together beside the worker. WinDivert
     // locates its driver relative to the DLL when it opens the first handle.
-    for name in ["WinDivert.dll", "WinDivert64.sys"] {
+    for (name, expected) in [
+        ("WinDivert.dll", "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2"),
+        ("WinDivert64.sys", "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2"),
+    ] {
         let path = directory.join(name);
-        let is_regular_file = fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_file());
-        if !is_regular_file {
-            return Err(io::Error::other(format!("LanePivot's bundled {name} is missing or invalid at {}. Reinstall LanePivot to restore it.", path.display())));
+        let valid = fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_file() && entry.len() <= 1024 * 1024)
+            && fs::read(&path).is_ok_and(|bytes| {
+                Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>() == expected
+            });
+        if !valid {
+            return Err(io::Error::other(format!("LanePivot's {name} is missing, unreadable or damaged. Run LanePivot Setup again and select Add/Reinstall components to repair it.")));
         }
     }
     Ok(directory.join("WinDivert.dll"))
+}
+
+#[cfg(test)]
+#[test]
+fn corrupt_runtime_fails_before_driver_loading() {
+    let path = std::env::temp_dir().join(format!("LanePivot-invalid-runtime-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("WinDivert.dll"), b"invalid").unwrap();
+    let error = runtime_in(&path).unwrap_err().to_string();
+    fs::remove_file(path.join("WinDivert.dll")).unwrap();
+    fs::remove_dir(path).unwrap();
+    assert!(error.contains("WinDivert.dll") && error.contains("repair"));
 }
 
 pub fn worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
@@ -85,9 +104,12 @@ pub fn worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     let run = || -> Result<(), Box<dyn std::error::Error>> {
         if stop.requested() { return Ok(()); }
         let driver = bundled_runtime()?;
-        let policy = Policy::compile(&initial, None)?.shared();
+        let policy = Policy::compile(&initial, None)?.prepare().shared();
         if stop.requested() { return Ok(()); }
-        let mut current_order = initial.adapter_order;
+        let mut current_order = policy.read().unwrap().metric_order(&initial);
+        if initial.adapter_order.len() >= 2 && current_order.is_empty() {
+            eprintln!("Windows metrics paused until all ranked adapters are available.");
+        }
         metrics.lock().unwrap().apply(&current_order)?;
         if current_order.len() >= 2 { eprintln!("Windows metrics applied to ranked adapters."); }
         let (refresh, dns_requested) = mpsc::sync_channel(1);
@@ -108,7 +130,7 @@ pub fn worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
                 let interval = match Policy::refresh_domain_masks(&cache_policy) {
                     Ok(active) => {
                         reported_error = false;
-                        if active { 4 } else { 60 }
+                        if active { 2 } else { 60 }
                     }
                     Err(error) => {
                         if !reported_error {
@@ -127,33 +149,47 @@ pub fn worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         let update_metrics = Arc::clone(&metrics);
         let update_stop = Arc::clone(&stop);
         let update_thread = thread::Builder::new().name("profile-updates".into()).spawn(move || {
+            let mut active = initial;
+            let mut checked = std::time::Instant::now();
             while !update_stop.requested() {
-                let profile = match incoming.recv_timeout(Duration::from_millis(100)) {
-                    Ok(profile) => profile,
+                let (profile, automatic) = match incoming.recv_timeout(Duration::from_millis(100)) {
+                    Ok(profile) => (profile, false),
+                    Err(mpsc::RecvTimeoutError::Timeout) if checked.elapsed() >= Duration::from_secs(5) => {
+                        checked = std::time::Instant::now();
+                        let previous = settings.read().unwrap().clone();
+                        if !previous.needs_refresh() { continue; }
+                        (active.clone(), true)
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 };
                 let previous = settings.read().unwrap().clone();
                 let updated = Policy::compile(&profile, Some(&previous)).and_then(|next| {
+                    let next = if automatic { next } else { next.prepare() };
                     if update_stop.requested() { return Err("Routing is stopping.".into()); }
-                    if profile.adapter_order != current_order {
-                        update_metrics.lock().unwrap().apply(&profile.adapter_order)?;
-                        if profile.adapter_order.len() >= 2 {
+                    let order = next.metric_order(&profile);
+                    if order != current_order {
+                        update_metrics.lock().unwrap().apply(&order)?;
+                        if order.len() >= 2 {
                             eprintln!("Windows metrics updated for the new adapter priority.");
                         } else if current_order.len() >= 2 {
                             eprintln!("Windows metrics restored to Automatic.");
                         }
-                        current_order = profile.adapter_order;
+                        current_order = order;
                     }
                     Ok(next)
                 });
                 match updated {
                     Ok(next) => {
+                        next.report_health();
                         *settings.write().unwrap() = next;
+                        active = profile;
+                        if automatic { continue; }
                         eprintln!("{APPLIED}");
                         let _ = refresh.try_send(());
                         let _ = refresh_masks.try_send(());
                     }
+                    Err(error) if automatic => eprintln!("Could not refresh adapters: {error}"),
                     Err(error) => eprintln!("{REJECTED}{error}"),
                 }
             }

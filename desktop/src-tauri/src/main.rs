@@ -5,6 +5,7 @@ mod import_rules;
 mod workspace;
 mod updates;
 mod diagnostics;
+mod health;
 #[path = "../../../src/profile.rs"]
 #[allow(dead_code)] // The GUI validates criteria. Only the worker matches packets.
 mod profile;
@@ -16,9 +17,7 @@ use std::{
     collections::VecDeque,
     fs::{self, File},
     io::{self, BufRead, BufReader, Write},
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
     sync::{mpsc, Arc, Mutex},
     thread,
     time::Duration,
@@ -44,6 +43,10 @@ struct Runtime {
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     logs: VecDeque<Log>,
+    unavailable: usize,
+    unreachable: usize,
+    udp_drops: [u64; 3],
+    limited_tcp: bool,
 }
 
 #[derive(Default)]
@@ -73,6 +76,20 @@ impl Inner {
         } else if let Some(error) = line.strip_prefix(REJECTED) {
             if let Some(reply) = self.pending.take() { let _ = reply.send(Err(error.into())); }
         } else {
+            if let Some(value) = line.strip_prefix("Unavailable routes: ") {
+                if let Ok(count) = value.parse() {
+                    if self.runtime.unavailable == count { return; }
+                    self.runtime.unavailable = count;
+                }
+            }
+            if let Some(value) = line.strip_prefix("Unreachable proxy endpoints: ") {
+                if let Ok(count) = value.parse() { self.runtime.unreachable = count; }
+            }
+            if let Some(value) = line.strip_prefix("UDP drops: ") {
+                let values: Vec<u64> = value.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                if let Ok(counts) = values.try_into() { self.runtime.udp_drops = counts; }
+            }
+            if line.contains("TCP relay unavailable:") { self.runtime.limited_tcp = true; }
             if let Some(error) = line.strip_prefix("Error: ") { self.runtime.error = Some(error.into()); }
             if diagnostics::is_worker_diagnostic(&line) { self.record(&line); }
             self.log(line);
@@ -326,17 +343,7 @@ async fn import_profile(app: tauri::AppHandle, engine: State<'_, Engine>, source
 }
 
 fn run_worker(engine: &Engine, helper: &Path, profile: &[u8], generation: u64) -> Result<(), String> {
-    let check = Command::new(helper).arg("--check-desktop-runtime")
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output().map_err(|error| format!("Could not run the WinDivert check: {error}"))?;
-    if !check.status.success() {
-        let error = String::from_utf8_lossy(&check.stderr);
-        return Err(if error.trim().is_empty() {
-            "WinDivert verification failed before requesting Administrator approval.".into()
-        } else {
-            error.trim().trim_start_matches("Error: ").to_owned()
-        });
-    }
+    health::run_check(helper, &["--check-desktop-runtime"])?;
     {
         let mut inner = engine.state.lock().unwrap();
         if inner.generation != generation { return Ok(()); }
@@ -345,7 +352,10 @@ fn run_worker(engine: &Engine, helper: &Path, profile: &[u8], generation: u64) -
     }
     let (mut server, name) = platform::Server::create().map_err(|error| format!("Could not create the worker pipes: {error}"))?;
     let process = platform::start_worker(helper, &["--desktop-worker".into(), name])
-        .map_err(|error| format!("Could not launch the routing worker: {error}"))?;
+        .map_err(|error| match error.raw_os_error() {
+            Some(5) => "Windows denied access to the routing worker. Check installation permissions and Windows Security protection history, then repair LanePivot with Setup.".into(),
+            _ => format!("Could not launch the routing worker: {error}"),
+        })?;
     engine.state.lock().unwrap().record(&format!("Routing worker PID {} launched.", platform::worker_id(&process)));
     let handshake = server.connect(&process).map_err(|error| format!("Could not connect to the routing worker: {error}"))
         .and_then(|()| send_profile(&mut server.control, START, profile).map_err(|error| format!("Could not send startup rules: {error}")));
@@ -464,7 +474,14 @@ fn restore_window(app: &tauri::AppHandle) {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let startup = std::env::var_os("LOCALAPPDATA").map(|folder| diagnostics::Diagnostics::new(
+        PathBuf::from(folder).join("com.lanepivot.desktop/logs/diagnostics.log")));
+    if let Some(log) = &startup { let _ = log.record(concat!("Opening LanePivot ", env!("CARGO_PKG_VERSION"), ".")); }
+    if let Err(error) = tauri::webview_version() {
+        health::startup_error(&startup, &format!("Microsoft Edge WebView2 Runtime is unavailable. Run LanePivot offline setup to install it.\n{error}"));
+        return;
+    }
+    let result = tauri::Builder::default()
         .manage(Engine::default())
         .manage(updates::UpdateState::default())
         .setup(|app| {
@@ -502,11 +519,14 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            health::check_installation, health::test_proxy, health::export_diagnostics,
             dashboard, runtime_snapshot, list_adapters, save_workspace, start_engine, stop_engine, pick_executable, open_diagnostic_log,
             list_import_profiles, import_profile, updates::check_startup_update, updates::install_update
         ])
-        .run(tauri::generate_context!())
-        .expect("Could not open LanePivot");
+        .run(tauri::generate_context!());
+    if let Err(error) = result {
+        health::startup_error(&startup, &format!("Could not open LanePivot. Run Setup to repair the installation.\n{error}"));
+    }
 }
 
 #[cfg(test)]
